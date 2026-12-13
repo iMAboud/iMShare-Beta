@@ -8948,48 +8948,9 @@ namespace iMShare
                             }
                             else
                             {
-                                // Multiple offline files: let friend pick 1 or multiple, or connect live!
-                                bool tryLiveInstead = false;
-                                var pickerDone = new ManualResetEventSlim(false);
-                                Dispatcher.BeginInvoke(new Action(delegate
-                                {
-                                    try
-                                    {
-                                        if (mySessionId != _downloadSessionId) return;
-                                        var dlg = new OfflinePickerDialog(_lastPeerOfflineCode ?? "", _lastPeerOfflineDrops, _lastPeerOfflineNowSec, true) { Owner = this };
-                                        bool? res = dlg.ShowDialog();
-                                        if (res == true && dlg.SelectedDrops != null && dlg.SelectedDrops.Count > 0)
-                                        {
-                                            _isDownloadWorking = false;
-                                            _activeDownloadCode = null;
-                                            _dotTimer.Stop();
-                                            StartOfflineBatchDownload(dlg.SelectedDrops);
-                                            return;
-                                        }
-                                        if (dlg.TryLiveRequested)
-                                        {
-                                            tryLiveInstead = true;
-                                            return;
-                                        }
-                                        _isDownloadWorking = false;
-                                        _activeDownloadCode = null;
-                                        _dotTimer.Stop();
-                                        if (_pbDownloadTrack != null) _pbDownloadTrack.Visibility = Visibility.Collapsed;
-                                        if (_spDownloadLiveInfo != null) _spDownloadLiveInfo.Visibility = Visibility.Collapsed;
-                                        if (_btnStartDownload != null)
-                                        {
-                                            _btnStartDownload.Content = UIStyles.CreateDownloadIcon(Brushes.White, 16);
-                                            _btnStartDownload.IsEnabled = true;
-                                        }
-                                        SetDownloadStatus(dropCount + " offline files ready", Color.FromRgb(0, 210, 245));
-                                    }
-                                    finally
-                                    {
-                                        pickerDone.Set();
-                                    }
-                                }));
-                                pickerDone.Wait();
-                                if (!tryLiveInstead) return;
+                                // Multiple offline files: keep 📦 N offline pill visible and auto-connect live
+                                SetDownloadStatus("Connecting live... (" + dropCount + " offline ready)", Color.FromRgb(0, 180, 216));
+                                AppendDownloadLog("\n" + dropCount + " offline drops available (click 📦 pill to pick); auto-connecting live...\n");
                             }
                         }
                     }
