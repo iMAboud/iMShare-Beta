@@ -653,7 +653,7 @@ namespace iMShare
             download_history = new List<DownloadHistoryItem>();
             compress_before_upload = false;
             auto_zip_large_batches = true;
-            auto_upload_diagnostics = true;
+            auto_upload_diagnostics = false;
             show_toast_notifications = true;
             play_notification_sound = true;
             download_conflict_policy = "overwrite";
@@ -1415,7 +1415,7 @@ namespace iMShare
                     }
                 }
                 catch { }
-                return "beta-0";
+                return "1.0";
             }
         }
 
@@ -4520,26 +4520,6 @@ namespace iMShare
                 catch { }
             });
 
-            AppUpdaterService.CheckForUpdateAsync(info =>
-            {
-                if (info != null && info.IsUpdateAvailable)
-                {
-                    Dispatcher.BeginInvoke(new Action(delegate
-                    {
-                        try
-                        {
-                            _pendingAppUpdate = info;
-                            if (_btnAppUpdate != null)
-                            {
-                                _btnAppUpdate.ToolTip = "Update iMShare to " + info.Tag + " and relaunch";
-                                _btnAppUpdate.Visibility = Visibility.Visible;
-                            }
-                        }
-                        catch { }
-                    }));
-                }
-            });
-
             SwitchMode(_currentMode);
 
             if (_initialFiles.Count > 0)
@@ -4603,7 +4583,7 @@ namespace iMShare
             titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // Left: Minimal Brand + Quiet Version Chip + Icon-Only GitHub Link
+            // Left: Minimal Brand
             StackPanel spTitleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
             var brandMark = UIStyles.CreateBrandMarkIcon(20);
             brandMark.Margin = new Thickness(0, 0, 9, 0);
@@ -4615,40 +4595,8 @@ namespace iMShare
                 FontSize = 15,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            Border versionBadge = new Border
-            {
-                CornerRadius = new CornerRadius(6),
-                Background = new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)),
-                Padding = new Thickness(6, 2, 6, 2),
-                Margin = new Thickness(8, 1, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = AppUpdaterService.CurrentVersion,
-                    Foreground = new SolidColorBrush(Color.FromRgb(160, 176, 204)),
-                    FontSize = 10.5,
-                    FontWeight = FontWeights.Medium
-                }
-            };
-            Button btnGitHub = new Button
-            {
-                Content = UIStyles.CreateGitHubIcon(new SolidColorBrush(Color.FromRgb(185, 198, 222)), 14),
-                Width = 26,
-                Height = 26,
-                Margin = new Thickness(6, 1, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = "Open GitHub Repository",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Colors.White, 7)
-            };
-            btnGitHub.Click += (s, e) =>
-            {
-                try { Process.Start(new ProcessStartInfo("https://github.com/iMAboud/iMShare-Beta") { UseShellExecute = true }); } catch { }
-            };
-            System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(btnGitHub, true);
             spTitleLeft.Children.Add(brandMark);
             spTitleLeft.Children.Add(tbTitleBold);
-            spTitleLeft.Children.Add(versionBadge);
-            spTitleLeft.Children.Add(btnGitHub);
             titleBar.Children.Add(spTitleLeft);
             Grid.SetColumn(spTitleLeft, 0);
 
@@ -11130,9 +11078,12 @@ namespace iMShare
         private TextBlock _lblCrocStatus;
         private Button _btnUpdateCroc;
         private readonly Action _onBeforeAppExit;
-        private TextBlock _lblAppVersion;
-        private TextBlock _lblAppUpdateStatus;
-        private Button _btnUpdateApp;
+        private RotateTransform _relayChevronRotate;
+        private StackPanel _relayBody;
+        private bool _isRelayExpanded = false;
+        private RotateTransform _techChevronRotate;
+        private StackPanel _techBody;
+        private bool _isTechExpanded = false;
         private CheckBox _chkAutoTelemetry;
         private CheckBox _chkToastNotifications;
         private CheckBox _chkNotifySound;
@@ -11141,9 +11092,6 @@ namespace iMShare
         private TextBlock _lblRelayHealth;
         private Button _btnReprobeRelays;
         private TextBlock _lblRelaySummary;
-        private RotateTransform _relayChevronRotate;
-        private StackPanel _relayBody;
-        private bool _isRelayExpanded = false;
 
         private StackPanel _spTransfersView;
 
@@ -11645,9 +11593,83 @@ namespace iMShare
             relayCard.Child = spRelayRoot;
             _spTransfersView.Children.Add(relayCard);
 
-            // Section 3: Updates & Diagnostics
-            Border systemCard = CreateSectionCard(new Thickness(0));
-            StackPanel spSystem = new StackPanel();
+            // Section 3: Preferences
+            Border prefsCard = CreateSectionCard();
+            StackPanel spPrefs = new StackPanel();
+
+            _chkToastNotifications = new CheckBox
+            {
+                IsChecked = _settingsService.Settings.show_toast_notifications
+            };
+            spPrefs.Children.Add(CreateToggleRow(
+                "Toast Notifications",
+                "Show floating popup when uploads or downloads finish",
+                _chkToastNotifications));
+
+            spPrefs.Children.Add(CreateDivider());
+
+            _chkNotifySound = new CheckBox
+            {
+                IsChecked = _settingsService.Settings.play_notification_sound
+            };
+            spPrefs.Children.Add(CreateToggleRow(
+                "Notification Sounds",
+                "Play soft cue when peer goes live or finishes",
+                _chkNotifySound));
+
+            prefsCard.Child = spPrefs;
+            _spTransfersView.Children.Add(prefsCard);
+
+            // Section 4: Advanced & Diagnostics (Collapsed by Default)
+            Border techCard = CreateSectionCard(new Thickness(0));
+            StackPanel spTechRoot = new StackPanel();
+
+            Border techHeader = new Border
+            {
+                Background = Brushes.Transparent,
+                Padding = new Thickness(14, 10, 14, 10),
+                CornerRadius = new CornerRadius(10),
+                Cursor = Cursors.Hand
+            };
+            techHeader.MouseEnter += (s, e) => techHeader.Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255));
+            techHeader.MouseLeave += (s, e) => techHeader.Background = Brushes.Transparent;
+
+            Grid gTechHeader = new Grid();
+            gTechHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gTechHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel spTechHdrText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            spTechHdrText.Children.Add(new TextBlock
+            {
+                Text = "Advanced & Diagnostics",
+                Foreground = Brushes.White,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 12.5
+            });
+            spTechHdrText.Children.Add(new TextBlock
+            {
+                Text = "Core engine, telemetry & process logs",
+                Foreground = new SolidColorBrush(Color.FromRgb(142, 154, 178)),
+                FontSize = 10.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 1.5, 0, 0)
+            });
+
+            FrameworkElement techChevronIcon = UIStyles.CreateChevronRightIcon(new SolidColorBrush(Color.FromRgb(170, 184, 210)), 11);
+            _techChevronRotate = new RotateTransform(0);
+            techChevronIcon.RenderTransformOrigin = new Point(0.5, 0.5);
+            techChevronIcon.RenderTransform = _techChevronRotate;
+            techChevronIcon.VerticalAlignment = VerticalAlignment.Center;
+            techChevronIcon.Margin = new Thickness(10, 0, 2, 0);
+
+            gTechHeader.Children.Add(spTechHdrText);
+            Grid.SetColumn(spTechHdrText, 0);
+            gTechHeader.Children.Add(techChevronIcon);
+            Grid.SetColumn(techChevronIcon, 1);
+            techHeader.Child = gTechHeader;
+
+            _techBody = new StackPanel { Visibility = Visibility.Collapsed };
+            _techBody.Children.Add(CreateDivider());
 
             _btnUpdateCroc = new Button
             {
@@ -11658,7 +11680,7 @@ namespace iMShare
                 FontSize = 11,
                 Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Color.FromArgb(65, 255, 255, 255), Colors.White, 7)
             };
-            spSystem.Children.Add(CreateActionRow(
+            _techBody.Children.Add(CreateActionRow(
                 "Core Engine",
                 "Version: " + CrocInstallerService.GetInstalledCrocVersion(),
                 out _lblCrocVersion,
@@ -11684,100 +11706,18 @@ namespace iMShare
                 );
             };
 
-            spSystem.Children.Add(CreateDivider());
-
-            _btnUpdateApp = new Button
-            {
-                Content = "Update",
-                Height = 28,
-                MinWidth = 74,
-                Padding = new Thickness(12, 0, 12, 0),
-                FontSize = 11,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(36, 34, 197, 94), Color.FromArgb(68, 34, 197, 94), Color.FromArgb(100, 34, 197, 94), Color.FromRgb(95, 232, 145), 7)
-            };
-            spSystem.Children.Add(CreateActionRow(
-                "iMShare App",
-                "Build: " + AppUpdaterService.CurrentVersion,
-                out _lblAppVersion,
-                out _lblAppUpdateStatus,
-                _btnUpdateApp));
-
-            _btnUpdateApp.Click += (s, e) =>
-            {
-                _btnUpdateApp.IsEnabled = false;
-                SetStatusLine(_lblAppUpdateStatus, "Checking iMShare-Beta releases...", Color.FromRgb(74, 222, 128));
-
-                AppUpdaterService.CheckForUpdateAsync(info =>
-                {
-                    Dispatcher.BeginInvoke(new Action(delegate
-                    {
-                        if (info == null || !string.IsNullOrEmpty(info.ErrorMessage))
-                        {
-                            _btnUpdateApp.IsEnabled = true;
-                            SetStatusLine(_lblAppUpdateStatus, info != null ? info.ErrorMessage : "Check failed.", Color.FromRgb(255, 107, 107));
-                            return;
-                        }
-
-                        if (!info.IsUpdateAvailable)
-                        {
-                            _btnUpdateApp.IsEnabled = true;
-                            SetStatusLine(_lblAppUpdateStatus, "Up to date (" + info.Tag + ")", Color.FromRgb(74, 222, 128));
-                            return;
-                        }
-
-                        SetStatusLine(_lblAppUpdateStatus, "Downloading " + info.Tag + "...", Color.FromRgb(74, 222, 128));
-                        AppUpdaterService.DownloadAndApplyUpdateAsync(
-                            info,
-                            msg => { Dispatcher.BeginInvoke(new Action(delegate { SetStatusLine(_lblAppUpdateStatus, msg); })); },
-                            pct => { Dispatcher.BeginInvoke(new Action(delegate { SetStatusLine(_lblAppUpdateStatus, string.Format("Downloading {0} ({1}%)...", info.Tag, pct)); })); },
-                            _onBeforeAppExit,
-                            err =>
-                            {
-                                Dispatcher.BeginInvoke(new Action(delegate
-                                {
-                                    _btnUpdateApp.IsEnabled = true;
-                                    SetStatusLine(_lblAppUpdateStatus, "Failed: " + err, Color.FromRgb(255, 107, 107));
-                                }));
-                            }
-                        );
-                    }));
-                });
-            };
-
-            spSystem.Children.Add(CreateDivider());
-
-            _chkToastNotifications = new CheckBox
-            {
-                IsChecked = _settingsService.Settings.show_toast_notifications
-            };
-            spSystem.Children.Add(CreateToggleRow(
-                "Toast Notifications",
-                "Show floating popup when uploads or downloads finish",
-                _chkToastNotifications));
-
-            spSystem.Children.Add(CreateDivider());
-
-            _chkNotifySound = new CheckBox
-            {
-                IsChecked = _settingsService.Settings.play_notification_sound
-            };
-            spSystem.Children.Add(CreateToggleRow(
-                "Notification Sounds",
-                "Play soft cue when peer goes live or finishes",
-                _chkNotifySound));
-
-            spSystem.Children.Add(CreateDivider());
+            _techBody.Children.Add(CreateDivider());
 
             _chkAutoTelemetry = new CheckBox
             {
                 IsChecked = _settingsService.Settings.auto_upload_diagnostics
             };
-            spSystem.Children.Add(CreateToggleRow(
+            _techBody.Children.Add(CreateToggleRow(
                 "Auto-upload Diagnostics",
-                "Send anonymized transfer logs (Beta)",
+                "Send anonymized transfer logs",
                 _chkAutoTelemetry));
 
-            spSystem.Children.Add(CreateDivider());
+            _techBody.Children.Add(CreateDivider());
 
             Button btnOpenLogs = new Button
             {
@@ -11794,15 +11734,24 @@ namespace iMShare
                 dlg.ShowDialog();
             };
             TextBlock lblLogsSubDummy, lblLogsStatusDummy;
-            spSystem.Children.Add(CreateActionRow(
+            _techBody.Children.Add(CreateActionRow(
                 "Process Logs",
                 "Inspect real-time croc output & errors",
                 out lblLogsSubDummy,
                 out lblLogsStatusDummy,
                 btnOpenLogs));
 
-            systemCard.Child = spSystem;
-            _spTransfersView.Children.Add(systemCard);
+            techHeader.MouseLeftButtonUp += (s, e) =>
+            {
+                _isTechExpanded = !_isTechExpanded;
+                _techBody.Visibility = _isTechExpanded ? Visibility.Visible : Visibility.Collapsed;
+                _techChevronRotate.Angle = _isTechExpanded ? 90 : 0;
+            };
+
+            spTechRoot.Children.Add(techHeader);
+            spTechRoot.Children.Add(_techBody);
+            techCard.Child = spTechRoot;
+            _spTransfersView.Children.Add(techCard);
 
             ScrollViewer svSettings = new ScrollViewer
             {
