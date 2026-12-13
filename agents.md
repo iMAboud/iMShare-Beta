@@ -110,20 +110,11 @@ dev/
 
 ---
 
-## Live Chat Service & Peer Signaling
-
-### `TransferChatService`
-- Uses WebSocket (`ClientWebSocket`) connected to `wss://ntfy.sh/imshare_{room}/ws`
-- Outgoing messages POSTed via `HttpWebRequest` to `https://ntfy.sh/imshare_{room}`
-- Auto-reconnection logic: If socket closes or drops unexpectedly, attempts auto-reconnect after 2.5 seconds
-- Broadcasts `Environment.MachineName` and receiving secret code in JSON envelope
-- Room naming: `imshare_{sanitized_code}`
-- `MessageReceived` event → dispatches incoming chat messages
-- `StatusChanged` event → reports Connected/Connecting/Reconnecting/Offline
+## Peer Signaling & Session Telemetry
 
 ### `TransferSignalService` & `SessionTelemetry`
 - Dedicated silent signaling channel on `wss://ntfy.sh/imshare_sig_{room}/ws?since=60s` / `https://ntfy.sh/imshare_sig_{room}`
-- Exchanges `hello`, `relay_update`, `need_https`, `store_token`, `compressing_reupload`, and `reupload_compressed` payloads (with 2s waiting heartbeats & 1.6s receiver pre-spawn relay lock) without polluting chat UI
+- Exchanges `hello`, `relay_update`, `need_https`, `store_token`, `compressing_reupload`, and `reupload_compressed` payloads (with 2s waiting heartbeats & 1.6s receiver pre-spawn relay lock)
 - `SessionTelemetry` / `TransferSessionTrace`: uploads anonymized paired `sender`/`receiver` phase timings (`room_hash` SHA-256 prefix, UTC timestamps, milestone events, filtered `raw_log`) to Cloudflare D1 via Worker `imshare-telemetry.a-boby14.workers.dev/ingest`
 
 ---
@@ -145,47 +136,32 @@ dev/
 
 ---
 
-## UI System (Programmatic WPF) — line 1890–5660
+## UI System (Programmatic WPF)
 
-### `MainWindow` :1890
-- Dimensions: `980x640` (Min: `880x560`), Borderless with acrylic ambient glow layers
-- **Whole-Window Atmosphere**: Subtle harmonic wave pattern texture (`CreateWavePatternBrush()`) at 16% opacity across the root window layer
+### `MainWindow`
+- Dimensions: `720x620` (Min: `640x540`), Borderless Windows 11 Fluent surface (`#111318`, `Segoe UI Variable Text`)
 - **Title Bar & Window Controls**:
-  - Status Badge Pill: status dot (`_statusDot`), status text (`_lblTitleStatus`), and animated signal bars (`_lblStatusSignal`: `ılı` -> `ı|ı` -> `||ı` -> `|||`)
-  - Mode switch button (`⇄ Upload` / `⇄ Download`), Settings button (SVG gear), Minimize (SVG chevron), Maximize / Restore (SVG square / restore), and Close (SVG XState) buttons with hover glow
-  - Double-click title bar to toggle maximize/restore, drag-restore repositioning, and taskbar-aware work area constraints
+  - Status Badge Pill: status dot (`_statusDot`), status text (`_lblTitleStatus`), live relay/RTT tooltip, and animated signal bars (`_lblStatusSignal`)
+  - Mode switch button (`⇄ Upload` / `⇄ Download`), Settings button, Fluent Minimize / Maximize / Red Close caption buttons
+  - Double-click title bar to toggle maximize/restore, drag-restore repositioning, and taskbar-aware work area constraints (`WM_GETMINMAXINFO`)
 - **Download View (Orbital Wheel & Progress Divider Composition)**:
-  - Central Hub: Title prompt, description, 190px compact pill input with neon gradient border, text box, `UIStyles.CreateDownloadIcon()` vector button, and animated `_downloadSuccessCard` (pop-in green banner on complete)
-  - Radial Orbit Ring: Dashed circular orbit (`_orbitCanvas`) placing friend satellite nodes and "+ Add Friend" node with dynamic sizing (42–64px based on count), true circular `Ellipse` + `ImageBrush` avatar rendering, unclipped bounds, friend-specific radiant 38px hover glow, z-index elevation, and instant 1-click `StartDownload()` execution
-  - Glowing Progress Bar Divider: Live dynamic progress bar (`_pbDownloadTrack` / `_pbDownloadFill`) positioned directly between the orbital wheel and recent transfers
-  - Floating Recent Transfers Bar with Inline Live Metrics: Header displaying "Recent Transfers" alongside live `_lblDownloadPercent`, `_lblDownloadSpeed`, and `_lblDownloadETA` without vertical layout shift
-  - Live Chat Panel: Streamlined 285px dark glass right column with incoming peer identity recognition and inline "+ Add Friend" suggestion cards
+  - Central Hub: Title prompt, subtitle, 196px Fluent code input (`Enter code...` placeholder), `UIStyles.CreateDownloadIcon()` vector button, and animated `_downloadSuccessCard`
+  - Radial Orbit Ring: Dashed circular orbit (`_orbitCanvas`) placing friend satellite nodes and "+ Add Friend" node with dynamic sizing (42–64px) and instant 1-click `StartDownload()`
+  - Glowing Progress Bar Divider: Live dynamic progress bar (`_pbDownloadTrack` / `_pbDownloadFill`) directly above recent transfers
+  - Floating Recent Transfers Bar with Inline Live Metrics (`_lblDownloadPercent`, `_lblDownloadSpeed`, `_lblDownloadETA`)
 - **Upload View (Floating Queue Hub & Live Previews)**:
-  - Top Action Bar: Toggleable `Compress: ON/OFF` zip pipeline (before or mid-upload with progress, auto-upload & peer retry prompt), quick `Copy Code` pill, `CreateClearIcon()` clear button, and `Ctrl+V` file paste
-  - Active Transfer Card: 28x28 rounded live thumbnail / shell icon preview, file name, size, animated progress track, and animated `_uploadSuccessCard` (pop-in green banner on complete)
+  - Top Action Bar: Toggleable `Compress: ON/OFF` zip pipeline (before or mid-upload with progress, auto-upload & peer retry prompt), quick `Copy Code` pill, `CreateClearIcon()` clear button, and `Ctrl+V` file/folder paste
+  - Active Transfer Card: 28x28 rounded live thumbnail / shell icon preview, file name, size, animated progress track, and animated `_uploadSuccessCard`
   - Queue Header Bar: "Transfer Queue" header (`_lblQueueHeader`) with "⚡ Merge All" button (`_btnMergeUpload`) triggering `MergeAllQueueIntoOneTransfer()`
-  - Queue Drop Zone: Dotted border container (`_queueDropContainer`) with smooth `ScaleTransform` zoom & neon glow on drag-over, queue items list with interactive Move Up (`▲`), Move Down (`▼`), and Remove (`✕`) buttons, empty state guide, and centered "Upload" button with upload vector icon and raised bottom margin
-  - Streamlined 285px live chat panel
-- **Mode Switch Button**: Dynamic neon `DropShadowEffect` with attached hover glow engine, automatically dispatching queued uploads on switch
+  - Queue Drop Zone: Dotted border container (`_queueDropContainer`) with drag-over scale & glow, queue reorder (`▲` / `▼`) / remove (`✕`), empty state guide (`Drop files or folders here` / `Ctrl+V`), and centered "Upload" button
+  - Bottom Secret Code Card: Display and 1-click copy for your transfer code
 
 ---
 
-## Dialogs & Modals — line 5670–6600
+## Dialogs & Modals
 
-- **`SecretCodeDialog` :5670**: Wave background texture, dual-color gradient border, acrylic glass background, ambient radial glow spots, pill buttons.
-- **`SettingsDialog` :5890**: Upload / Download settings, custom download directory, custom relay host/port, core croc engine update manager, diagnostics log launcher with pill buttons and hover glow.
-- **`DebugLogDialog` :6285**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons with pill styling and hover glow.
-- **`FriendDialog` :6425**: Add / Edit contact modal matching `SecretCodeDialog` visual language with avatar preview picker, wave background texture, dual border gradient, and pill-shaped action buttons with hover glow.
-- **`ScreenPickerModal`**: Discord-style modal with live thumbnail previews, application process icons, display/window switcher, quality selector (720p/1080p, 30/60 FPS), glowing selection card, and Go Live button.
-
----
-
-## Live Screen Streaming, Remote Control & Watching Engine
-
-- **`StreamHost`**: High-performance Win32 screen and window capture loop (`BitBlt` with `CAPTUREBLT` `0x40CC0020`, `PrintWindow` fallback, client-rect DPI coordinate mapping, static-screen hash skip, portrait scaling, adaptive 180KB cloud relay frames, 10m public IP / 30s virtual-filtered local IP caches), UPnP automatic port forwarding, multi-broker + WSS `FastMqttClient` failover (`broker.hivemq.com`/`broker.emqx.io` TCP 1883 & WSS 8884/8084, exponential backoff), decoupled non-blocking `ViewerSession` with 512KB TCP buffers & 5s keepalive pings, and `StreamViewer` reusable frame buffer + non-blocking coalesced background input queue thread.
-- **`StreamViewer`**: Multi-tier hybrid socket & relay client with public IP and UPnP reverse listen port hole punching, strict self-loopback filtering, 60Hz throttled mouse input dispatch, single-slot non-blocking relay decode (`_latestRelayBytes`), lean 64KB TCP socket buffers, Windows key local interception guard, packet deserialization loop, WPF `BitmapSource` frame renderer, normalized coordinate mapper with uniform aspect scaling, input event dispatcher, and control request manager.
-- **`Stream & Watch View`**: Uncluttered top bar with code and PiP thumbnail, Row 2 host permission dock below stage with live toggle buttons (`🖱️ Mouse`, `⌨️ Keyboard`, `🎮 Controller`, `✓ Give All`, `✕ Revoke All`) always visible while streaming, host consent confirmation card, single-slot zero-lag WPF Dispatcher render queues (`_latestViewerFrame`, `_latestLocalFrame`), viewer control badge & request button, video stage with transparent hit-testing for input capture, standby 5x2 friend quick-watch grid, overlay player bar, global panic shortcut (`Ctrl+Shift+S`), and 285px live stream chat & friends sidebar.
-- **`StreamFullscreenWindow`**: Discord-style borderless fullscreen positioned dynamically on the active monitor via Win32 `MonitorFromWindow` and `GetMonitorInfo` to prevent monitor jumping, pure black background, auto-hiding top floating dock (LIVE badge, stream title, live metrics, and `✕ Exit Fullscreen (Esc)` button), fading after 2.5s idle mouse inactivity, and seamless remote input capture forwarding.
-- **`Window Management`**: Borderless WPF window with Win32 `WM_GETMINMAXINFO` hook preserving taskbars across multiple monitors, dynamic seamless maximize/restore margins, and DragMove support.
-- **`SettingsDialog & ScreenPickerModal`**: Tabbed `SettingsDialog` with dedicated "⚡ Transfers & Relay" and "📡 Stream & Remote" tabs (security notice policy replacing pre-defined access checkboxes, customizable panic shortcut, default quality) and modern pill-shaped ComboBox dropdown (`UIStyles.CreatePillComboBoxStyle`).
+- **`SecretCodeDialog`**: Fluent dark modal for initial transfer code configuration.
+- **`SettingsDialog`**: Single-view File Sharing settings (`Secret Code` / `Download Directory`, `Custom Relay`, `Core Engine Update`, `App Beta Update`, `Diagnostics & View Logs`, and `Auto-upload session diagnostics`).
+- **`DebugLogDialog`**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons.
+- **`FriendDialog`**: Add / Edit contact modal with avatar preview picker and pill action buttons.
 
