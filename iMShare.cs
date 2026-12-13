@@ -8979,14 +8979,13 @@ namespace iMShare
                     if (!string.IsNullOrEmpty(_peerDownloadStoreToken))
                     {
                         string tokenToUse = _peerDownloadStoreToken;
-                        bool useRenameConflict = string.Equals(_settingsService.Settings.download_conflict_policy, "rename", StringComparison.OrdinalIgnoreCase);
                         SetDownloadStatus("Downloading via HTTPS relay...", Color.FromRgb(0, 180, 216));
                         AppendDownloadLog("\nReceiving via Encrypted HTTPS Relay (Port 443)...\n");
 
                         var storePsi = new ProcessStartInfo
                         {
                             FileName = crocBin,
-                            Arguments = "--yes --ignore-stdin " + (useRenameConflict ? "--rename " : "--overwrite ") +
+                            Arguments = "--yes --ignore-stdin --overwrite --no-update-check --disable-clipboard " +
                                 (!string.IsNullOrEmpty(targetDownloadDir) ? "--out \"" + FormatCrocOutArg(targetDownloadDir) + "\" " : "") +
                                 "\"" + tokenToUse + "\"",
                             RedirectStandardOutput = true,
@@ -8997,6 +8996,7 @@ namespace iMShare
                                 ? targetDownloadDir
                                 : AppDomain.CurrentDomain.BaseDirectory
                         };
+                        CrocProcessManager.ApplyProxyEnvironment(storePsi, true);
 
                         try
                         {
@@ -9050,6 +9050,11 @@ namespace iMShare
                         {
                             AppendDownloadLog("\nOffline Drop link/token could not be downloaded (expired or invalid).\n");
                             break;
+                        }
+                        else
+                        {
+                            _peerDownloadStoreToken = null;
+                            _activeOfflineDropId = null;
                         }
                     }
 
@@ -9625,6 +9630,15 @@ namespace iMShare
                 if (fileCreated.Success)
                 {
                     dPath = fileCreated.Groups[1].Value.Trim();
+                }
+
+                if (cleanLine.StartsWith("Total:", StringComparison.OrdinalIgnoreCase))
+                {
+                    dSize = cleanLine.Substring(6).Trim();
+                }
+                else if (cleanLine.StartsWith("Downloading ", StringComparison.OrdinalIgnoreCase) && cleanLine.IndexOf("%", StringComparison.Ordinal) < 0)
+                {
+                    dName = cleanLine.Substring(12).Trim();
                 }
 
                 int? foundPct = null;
