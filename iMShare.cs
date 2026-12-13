@@ -526,6 +526,7 @@ namespace iMShare
         public ActiveTransferInfo active_transfer { get; set; }
         public bool compress_before_upload { get; set; }
         public bool auto_upload_diagnostics { get; set; }
+        public bool show_toast_notifications { get; set; }
         public string download_conflict_policy { get; set; }
 
         public AppSettings()
@@ -534,6 +535,7 @@ namespace iMShare
             download_history = new List<DownloadHistoryItem>();
             compress_before_upload = false;
             auto_upload_diagnostics = true;
+            show_toast_notifications = true;
             download_conflict_policy = "overwrite";
         }
     }
@@ -7213,6 +7215,7 @@ namespace iMShare
                             _isCompressingUpload = false;
                             _compressRequestedMidUpload = false;
                             string succName = _currentActiveUploadItem != null ? _currentActiveUploadItem.DisplayName : "File";
+                            string succSize = (_currentActiveUploadItem != null && !string.IsNullOrEmpty(_currentActiveUploadItem.FileSizeText)) ? _currentActiveUploadItem.FileSizeText : "";
                             _currentActiveUploadItem = null;
                             _activeUploadPaths.Clear();
                             _originalActiveUploadPaths.Clear();
@@ -7235,6 +7238,12 @@ namespace iMShare
                                             _activeUploadCard.Visibility = Visibility.Collapsed;
                                         }
                                     });
+                                if (_settingsService.Settings.show_toast_notifications)
+                                {
+                                    bool dupSize = !string.IsNullOrEmpty(succSize) && !string.IsNullOrEmpty(succName) && succName.Contains(succSize);
+                                    string upToastDetail = (!dupSize && !string.IsNullOrEmpty(succSize)) ? (succSize + " • " + upElapsedLabel) : upElapsedLabel;
+                                    ShowDesktopToast(false, succName, upToastDetail, null);
+                                }
 
                                 foreach (var p in paths)
                                 {
@@ -7549,6 +7558,24 @@ namespace iMShare
             catch (Exception ex)
             {
                 AppLogger.LogException("ClearUpload", ex);
+            }
+        }
+
+        private void ShowDesktopToast(bool isDownload, string itemName, string detailsText, string openTargetPath)
+        {
+            if (_settingsService != null && !_settingsService.Settings.show_toast_notifications) return;
+            try
+            {
+                if (!Dispatcher.CheckAccess())
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate { ShowDesktopToast(isDownload, itemName, detailsText, openTargetPath); }));
+                    return;
+                }
+                TransferToastWindow.ShowToast(this, isDownload, itemName, detailsText, openTargetPath);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogException("ShowDesktopToast", ex);
             }
         }
 
@@ -8240,6 +8267,12 @@ namespace iMShare
                                     ? ("Received " + (downloadedName ?? "File") + " • " + dlElapsedLabel + " • Open")
                                     : ("Received " + (downloadedName ?? "File") + " • " + dlElapsedLabel);
                                 TriggerSuccessAnimation(_downloadSuccessCard, _downloadSuccessScale, dlBanner, _lblDownloadSuccessText);
+                                if (_settingsService.Settings.show_toast_notifications)
+                                {
+                                    string dlToastSize = (!string.IsNullOrEmpty(downloadedSize) && downloadedSize != "N/A") ? (downloadedSize + " • ") : "";
+                                    string dlToastDetail = dlToastSize + dlElapsedLabel + (!string.IsNullOrEmpty(openTarget) ? " • Click to open" : "");
+                                    ShowDesktopToast(true, downloadedName ?? "Downloaded File", dlToastDetail, openTarget);
+                                }
 
                                 var item = new DownloadHistoryItem
                                 {
@@ -9829,6 +9862,7 @@ namespace iMShare
         private TextBlock _lblAppUpdateStatus;
         private Button _btnUpdateApp;
         private CheckBox _chkAutoTelemetry;
+        private CheckBox _chkToastNotifications;
         private CheckBox _chkRenameConflict;
         private TextBlock _lblRelayHealth;
         private Button _btnReprobeRelays;
@@ -9987,7 +10021,7 @@ namespace iMShare
             Background = Brushes.Transparent;
             Width = 468;
             SizeToContent = SizeToContent.Height;
-            MaxHeight = 610;
+            MaxHeight = 675;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             FontFamily = UIStyles.GetModernFontFamily();
             UIStyles.ApplyModernControlResources(this, primaryColor);
@@ -10428,6 +10462,17 @@ namespace iMShare
 
             spSystem.Children.Add(CreateDivider());
 
+            _chkToastNotifications = new CheckBox
+            {
+                IsChecked = _settingsService.Settings.show_toast_notifications
+            };
+            spSystem.Children.Add(CreateToggleRow(
+                "Toast Notifications",
+                "Show floating popup when uploads or downloads finish",
+                _chkToastNotifications));
+
+            spSystem.Children.Add(CreateDivider());
+
             _chkAutoTelemetry = new CheckBox
             {
                 IsChecked = _settingsService.Settings.auto_upload_diagnostics
@@ -10468,7 +10513,7 @@ namespace iMShare
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                MaxHeight = 435,
+                MaxHeight = 505,
                 Margin = new Thickness(0, 0, 0, 14),
                 Style = UIStyles.CreateModernScrollViewerStyle(primaryColor),
                 Content = _spTransfersView
@@ -10523,12 +10568,17 @@ namespace iMShare
                 _settingsService.Settings.custom_relay_server = string.IsNullOrEmpty(_txtRelayHost.Text.Trim()) ? null : _txtRelayHost.Text.Trim();
                 _settingsService.Settings.custom_relay_password = string.IsNullOrEmpty(_txtRelayPass.Text.Trim()) ? null : _txtRelayPass.Text.Trim();
 
+                if (_chkToastNotifications != null)
+                {
+                    _settingsService.Settings.show_toast_notifications = _chkToastNotifications.IsChecked == true;
+                }
+
                 if (_chkAutoTelemetry != null)
                 {
                     _settingsService.Settings.auto_upload_diagnostics = _chkAutoTelemetry.IsChecked == true;
                 }
 
-                AppLogger.Log("SettingsDialog: Saved settings (UploadCode: " + _settingsService.Settings.code + ", CustomDir: " + _settingsService.Settings.custom_download_dir + ", Conflict: " + _settingsService.Settings.download_conflict_policy + ", Relay: " + _settingsService.Settings.custom_relay_server + ")");
+                AppLogger.Log("SettingsDialog: Saved settings (UploadCode: " + _settingsService.Settings.code + ", CustomDir: " + _settingsService.Settings.custom_download_dir + ", Conflict: " + _settingsService.Settings.download_conflict_policy + ", Toast: " + _settingsService.Settings.show_toast_notifications + ", Relay: " + _settingsService.Settings.custom_relay_server + ")");
                 DialogResult = true;
                 Close();
             };
@@ -10936,6 +10986,247 @@ namespace iMShare
             rootGrid.Children.Add(sp);
             mainBorder.Child = rootGrid;
             Content = mainBorder;
+        }
+    }
+
+    public class TransferToastWindow : Window
+    {
+        private static readonly List<TransferToastWindow> _activeToasts = new List<TransferToastWindow>();
+        private readonly TranslateTransform _slideTransform = new TranslateTransform(28, 0);
+        private DispatcherTimer _autoCloseTimer;
+        private bool _isClosing = false;
+
+        public static void ShowToast(Window owner, bool isDownload, string title, string subtitle, string openTargetPath)
+        {
+            var toast = new TransferToastWindow(owner, isDownload, title, subtitle, openTargetPath);
+            toast.Show();
+        }
+
+        private static void RepositionToasts()
+        {
+            Rect workArea = SystemParameters.WorkArea;
+            double bottomY = workArea.Bottom - 14;
+            for (int i = _activeToasts.Count - 1; i >= 0; i--)
+            {
+                var t = _activeToasts[i];
+                if (t._isClosing) continue;
+                double h = t.ActualHeight > 0 ? t.ActualHeight : 88;
+                t.Left = workArea.Right - t.Width - 10;
+                t.Top = bottomY - h;
+                bottomY = t.Top + 6;
+            }
+        }
+
+        public TransferToastWindow(Window owner, bool isDownload, string itemTitle, string details, string openTargetPath)
+        {
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ShowActivated = false;
+            Width = 374;
+            SizeToContent = SizeToContent.Height;
+            FontFamily = UIStyles.GetModernFontFamily();
+
+            SnapsToDevicePixels = true;
+            UseLayoutRounding = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
+            RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
+            RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
+
+            Color accent = isDownload ? Color.FromRgb(56, 214, 145) : Color.FromRgb(168, 118, 255);
+            Color glowTint = isDownload ? Color.FromArgb(46, 34, 197, 94) : Color.FromArgb(46, 168, 85, 247);
+            Color badgeFill = isDownload ? Color.FromArgb(38, 34, 197, 94) : Color.FromArgb(38, 168, 85, 247);
+            Color badgeBorder = isDownload ? Color.FromArgb(95, 74, 222, 128) : Color.FromArgb(95, 192, 132, 252);
+
+            Border card = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(245, 21, 24, 34)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(14),
+                Cursor = Cursors.Hand,
+                Opacity = 0,
+                RenderTransform = _slideTransform,
+                ClipToBounds = true,
+                Effect = new DropShadowEffect { BlurRadius = 24, ShadowDepth = 6, Opacity = 0.72, Color = Colors.Black }
+            };
+
+            Grid cardLayer = new Grid();
+            cardLayer.Children.Add(new Border
+            {
+                Background = new RadialGradientBrush(glowTint, Colors.Transparent)
+                {
+                    GradientOrigin = new Point(0.12, 0.2),
+                    Center = new Point(0.12, 0.2),
+                    RadiusX = 0.75,
+                    RadiusY = 0.95
+                },
+                IsHitTestVisible = false
+            });
+
+            Grid contentGrid = new Grid { Margin = new Thickness(13, 12, 11, 12) };
+            contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border iconBadge = new Border
+            {
+                Width = 38,
+                Height = 38,
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(badgeFill),
+                BorderBrush = new SolidColorBrush(badgeBorder),
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = isDownload
+                    ? UIStyles.CreateDownloadIcon(new SolidColorBrush(accent), 17)
+                    : UIStyles.CreateUploadIcon(new SolidColorBrush(accent), 17)
+            };
+
+            StackPanel spText = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 8, 0)
+            };
+            spText.Children.Add(new TextBlock
+            {
+                Text = isDownload ? "iMShare • Received" : "iMShare • Uploaded",
+                Foreground = new SolidColorBrush(accent),
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold
+            });
+            spText.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrEmpty(itemTitle) ? (isDownload ? "File received" : "File sent") : itemTitle,
+                Foreground = Brushes.White,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 1.5, 0, 1.5)
+            });
+            if (!string.IsNullOrEmpty(details))
+            {
+                spText.Children.Add(new TextBlock
+                {
+                    Text = details,
+                    Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 189)),
+                    FontSize = 11,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+            }
+
+            Button btnClose = new Button
+            {
+                Content = UIStyles.CreateCloseIcon(new SolidColorBrush(Color.FromRgb(170, 184, 208)), 10),
+                Width = 24,
+                Height = 24,
+                VerticalAlignment = VerticalAlignment.Top,
+                ToolTip = "Dismiss",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(30, 255, 255, 255), Color.FromArgb(50, 255, 255, 255), Colors.White, 6)
+            };
+            btnClose.Click += (s, e) =>
+            {
+                e.Handled = true;
+                DismissAnimated(card);
+            };
+
+            contentGrid.Children.Add(iconBadge);
+            Grid.SetColumn(iconBadge, 0);
+            contentGrid.Children.Add(spText);
+            Grid.SetColumn(spText, 1);
+            contentGrid.Children.Add(btnClose);
+            Grid.SetColumn(btnClose, 2);
+
+            cardLayer.Children.Add(contentGrid);
+            card.Child = cardLayer;
+            Content = card;
+
+            card.MouseLeftButtonUp += (s, e) =>
+            {
+                if (btnClose.IsMouseOver) return;
+                try
+                {
+                    if (isDownload && !string.IsNullOrEmpty(openTargetPath))
+                    {
+                        if (File.Exists(openTargetPath))
+                        {
+                            Process.Start("explorer.exe", "/select,\"" + openTargetPath + "\"");
+                        }
+                        else if (Directory.Exists(openTargetPath))
+                        {
+                            Process.Start("explorer.exe", "\"" + openTargetPath + "\"");
+                        }
+                    }
+                    else if (owner != null)
+                    {
+                        if (owner.WindowState == WindowState.Minimized) owner.WindowState = WindowState.Normal;
+                        owner.Activate();
+                    }
+                }
+                catch { }
+                DismissAnimated(card);
+            };
+
+            _autoCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(4800) };
+            _autoCloseTimer.Tick += (s, e) =>
+            {
+                _autoCloseTimer.Stop();
+                DismissAnimated(card);
+            };
+
+            card.MouseEnter += (s, e) => { if (_autoCloseTimer != null) _autoCloseTimer.Stop(); };
+            card.MouseLeave += (s, e) =>
+            {
+                if (!_isClosing && _autoCloseTimer != null)
+                {
+                    _autoCloseTimer.Interval = TimeSpan.FromMilliseconds(1800);
+                    _autoCloseTimer.Start();
+                }
+            };
+
+            Loaded += (s, e) =>
+            {
+                _activeToasts.Add(this);
+                RepositionToasts();
+
+                var slideIn = new DoubleAnimation(28, 0, TimeSpan.FromMilliseconds(220))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
+                var fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200));
+                _slideTransform.BeginAnimation(TranslateTransform.XProperty, slideIn);
+                card.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+                _autoCloseTimer.Start();
+            };
+
+            Closed += (s, e) =>
+            {
+                _activeToasts.Remove(this);
+                RepositionToasts();
+            };
+        }
+
+        private void DismissAnimated(Border card)
+        {
+            if (_isClosing) return;
+            _isClosing = true;
+            if (_autoCloseTimer != null) _autoCloseTimer.Stop();
+
+            var slideOut = new DoubleAnimation(0, 26, TimeSpan.FromMilliseconds(190))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+            };
+            var fadeOut = new DoubleAnimation(card.Opacity, 0, TimeSpan.FromMilliseconds(190));
+            fadeOut.Completed += (s, e) =>
+            {
+                try { Close(); } catch { }
+            };
+            _slideTransform.BeginAnimation(TranslateTransform.XProperty, slideOut);
+            card.BeginAnimation(UIElement.OpacityProperty, fadeOut);
         }
     }
     #endregion

@@ -151,7 +151,8 @@ dev/
 ## Dialogs & Modals
 
 - **`SecretCodeDialog`**: Compact Win11 dark modal with `Plus Jakarta Sans` typography for initial transfer code configuration.
-- **`SettingsDialog`**: Minimalist grouped Win11 settings modal (`Secret Code` / `Custom Download Folder` + conflict policy `--overwrite` vs `--rename` via capsule toggle switches, `Custom Relay & Health` collapsed by default, `Core Engine Update`, `iMShare App Update`, `Auto-upload Diagnostics` toggle, `Process Logs` viewer, and slim 5px rounded pill scrollbar).
+- **`SettingsDialog`**: Minimalist grouped Win11 settings modal (`Secret Code` / `Custom Download Folder` + conflict policy `--overwrite` vs `--rename` via capsule toggle switches, `Custom Relay & Health` collapsed by default, `Core Engine Update`, `iMShare App Update`, `Toast Notifications` toggle `show_toast_notifications`, `Auto-upload Diagnostics` toggle, `Process Logs` viewer, and slim 5px rounded pill scrollbar).
+- **`TransferToastWindow`**: Non-focus-stealing bottom-right desktop toast notification popup (slide/fade animation, Explorer reveal / app activate on click, hover-pause auto-dismiss, respects `show_toast_notifications`).
 - **`DebugLogDialog`**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons.
 - **`FriendDialog`**: Add / Edit contact modal with avatar preview picker and pill action buttons.
 
