@@ -165,4 +165,5 @@ dev/
 - **`TransferToastWindow`**: Non-focus-stealing bottom-right desktop toast notification popup (slide/fade animation, Explorer reveal / app activate on click, hover-pause auto-dismiss, respects `show_toast_notifications`).
 - **`DebugLogDialog`**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons.
 - **`FriendDialog`**: Add / Edit contact modal with avatar preview picker and pill action buttons.
+- **`OfflineDropsDialog` & `OfflinePickerDialog`**: Sender active offline drops manager (`croc --revoke` + D1 revoke) and receiver multi-file offline picker (`OfflineDropService`).
 

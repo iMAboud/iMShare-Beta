@@ -2730,6 +2730,228 @@ namespace iMShare
         }
     }
 
+    public class OfflineDropItem
+    {
+        public string drop_id { get; set; }
+        public string room_hash { get; set; }
+        public string file_name { get; set; }
+        public long file_size_bytes { get; set; }
+        public string share_url { get; set; }
+        public string store_token { get; set; }
+        public string revoke_id { get; set; }
+        public int max_downloads { get; set; }
+        public int downloads_used { get; set; }
+        public long expires_at_sec { get; set; }
+        public long created_at { get; set; }
+
+        public int RemainingDownloads
+        {
+            get { return Math.Max(0, max_downloads - downloads_used); }
+        }
+
+        public string FormatRemainingTime(long nowSec)
+        {
+            long rem = expires_at_sec - nowSec;
+            if (rem <= 0) return "Expired";
+            if (rem >= 86400)
+            {
+                long d = rem / 86400;
+                long h = (rem % 86400) / 3600;
+                return h > 0 ? (d + "d " + h + "h left") : (d + "d left");
+            }
+            if (rem >= 3600)
+            {
+                long h = rem / 3600;
+                long m = (rem % 3600) / 60;
+                return m > 0 ? (h + "h " + m + "m left") : (h + "h left");
+            }
+            return Math.Max(1, rem / 60) + "m left";
+        }
+    }
+
+    public static class OfflineDropService
+    {
+        private const string BaseUrl = "https://imshare-telemetry.a-boby14.workers.dev";
+        private const string ApiKey = "ims_beta_ingest_v1_9f4c2a8e";
+
+        public static long ParseDurationSeconds(string dur)
+        {
+            if (string.IsNullOrEmpty(dur)) return 30L * 86400L;
+            string s = dur.Trim().ToLowerInvariant();
+            long n;
+            if (s.EndsWith("w") && long.TryParse(s.Substring(0, s.Length - 1), out n)) return Math.Max(60, n * 604800L);
+            if (s.EndsWith("d") && long.TryParse(s.Substring(0, s.Length - 1), out n)) return Math.Max(60, n * 86400L);
+            if (s.EndsWith("h") && long.TryParse(s.Substring(0, s.Length - 1), out n)) return Math.Max(60, n * 3600L);
+            if (s.EndsWith("m") && long.TryParse(s.Substring(0, s.Length - 1), out n)) return Math.Max(60, n * 60L);
+            return 30L * 86400L;
+        }
+
+        public static string ExtractRevokeIdFromUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return null;
+            int idx = url.IndexOf("/s/", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            string rest = url.Substring(idx + 3);
+            int hashIdx = rest.IndexOfAny(new char[] { '#', '?', '/' });
+            if (hashIdx >= 0) rest = rest.Substring(0, hashIdx);
+            return string.IsNullOrEmpty(rest) ? null : rest.Trim();
+        }
+
+        private static string PostJsonSync(string path, Dictionary<string, object> payload)
+        {
+            var js = new JavaScriptSerializer { MaxJsonLength = 256 * 1024 };
+            byte[] bytes = Encoding.UTF8.GetBytes(js.Serialize(payload));
+            var req = (HttpWebRequest)WebRequest.Create(BaseUrl + path);
+            req.Method = "POST";
+            req.ContentType = "application/json";
+            req.Headers["X-iMShare-Ingest"] = ApiKey;
+            req.UserAgent = "iMShare-Offline/" + AppUpdaterService.CurrentVersion;
+            req.Timeout = 5000;
+            req.ReadWriteTimeout = 5000;
+            using (var s = req.GetRequestStream()) { s.Write(bytes, 0, bytes.Length); }
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                return sr.ReadToEnd();
+            }
+        }
+
+        public static void PublishDropAsync(string roomCode, OfflineDropItem item, Action onDone = null)
+        {
+            if (string.IsNullOrEmpty(roomCode) || item == null) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    var payload = new Dictionary<string, object>
+                    {
+                        { "drop_id", item.drop_id },
+                        { "room_hash", SessionTelemetry.ComputeRoomHash(roomCode) },
+                        { "file_name", item.file_name },
+                        { "file_size_bytes", item.file_size_bytes },
+                        { "share_url", item.share_url },
+                        { "store_token", item.store_token ?? "" },
+                        { "revoke_id", item.revoke_id ?? "" },
+                        { "max_downloads", item.max_downloads },
+                        { "expires_at_sec", item.expires_at_sec }
+                    };
+                    PostJsonSync("/offline/publish", payload);
+                }
+                catch { }
+                if (onDone != null) { try { onDone(); } catch { } }
+            });
+        }
+
+        public static List<OfflineDropItem> ListDropsSync(string roomCode, out long nowSec)
+        {
+            nowSec = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            var list = new List<OfflineDropItem>();
+            if (string.IsNullOrEmpty(roomCode)) return list;
+            try
+            {
+                string hash = SessionTelemetry.ComputeRoomHash(roomCode);
+                var req = (HttpWebRequest)WebRequest.Create(BaseUrl + "/offline/list?room_hash=" + Uri.EscapeDataString(hash));
+                req.Method = "GET";
+                req.Headers["X-iMShare-Ingest"] = ApiKey;
+                req.UserAgent = "iMShare-Offline/" + AppUpdaterService.CurrentVersion;
+                req.Timeout = 3500;
+                req.ReadWriteTimeout = 3500;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    var js = new JavaScriptSerializer();
+                    var root = js.DeserializeObject(json) as Dictionary<string, object>;
+                    if (root != null)
+                    {
+                        if (root.ContainsKey("now_sec"))
+                        {
+                            try { nowSec = Convert.ToInt64(root["now_sec"]); } catch { }
+                        }
+                        var arr = root.ContainsKey("drops") ? root["drops"] as object[] : null;
+                        if (arr != null)
+                        {
+                            foreach (var obj in arr)
+                            {
+                                var d = obj as Dictionary<string, object>;
+                                if (d == null) continue;
+                                var item = new OfflineDropItem
+                                {
+                                    drop_id = d.ContainsKey("drop_id") ? Convert.ToString(d["drop_id"]) : "",
+                                    room_hash = d.ContainsKey("room_hash") ? Convert.ToString(d["room_hash"]) : "",
+                                    file_name = d.ContainsKey("file_name") ? Convert.ToString(d["file_name"]) : "File",
+                                    file_size_bytes = d.ContainsKey("file_size_bytes") ? Convert.ToInt64(d["file_size_bytes"]) : 0,
+                                    share_url = d.ContainsKey("share_url") ? Convert.ToString(d["share_url"]) : "",
+                                    store_token = d.ContainsKey("store_token") ? Convert.ToString(d["store_token"]) : "",
+                                    revoke_id = d.ContainsKey("revoke_id") ? Convert.ToString(d["revoke_id"]) : "",
+                                    max_downloads = d.ContainsKey("max_downloads") ? Convert.ToInt32(d["max_downloads"]) : 1,
+                                    downloads_used = d.ContainsKey("downloads_used") ? Convert.ToInt32(d["downloads_used"]) : 0,
+                                    expires_at_sec = d.ContainsKey("expires_at_sec") ? Convert.ToInt64(d["expires_at_sec"]) : 0,
+                                    created_at = d.ContainsKey("created_at") ? Convert.ToInt64(d["created_at"]) : 0
+                                };
+                                if (!string.IsNullOrEmpty(item.drop_id) && (!string.IsNullOrEmpty(item.store_token) || !string.IsNullOrEmpty(item.share_url)))
+                                {
+                                    list.Add(item);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        public static void MarkConsumedAsync(string dropId)
+        {
+            if (string.IsNullOrEmpty(dropId)) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { PostJsonSync("/offline/consumed", new Dictionary<string, object> { { "drop_id", dropId } }); }
+                catch { }
+            });
+        }
+
+        public static bool RevokeDropSync(string dropId, string revokeId, string crocBin)
+        {
+            bool remoteDeleted = false;
+            if (!string.IsNullOrEmpty(revokeId) && !string.IsNullOrEmpty(crocBin) && File.Exists(crocBin))
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = crocBin,
+                        Arguments = "--yes --no-update-check --revoke \"" + revokeId + "\"",
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    CrocProcessManager.ApplyProxyEnvironment(psi, true);
+                    using (var proc = Process.Start(psi))
+                    {
+                        if (proc != null)
+                        {
+                            proc.WaitForExit(8000);
+                            remoteDeleted = (proc.ExitCode == 0);
+                        }
+                    }
+                }
+                catch { }
+            }
+            try
+            {
+                PostJsonSync("/offline/revoke", new Dictionary<string, object> { { "drop_id", dropId } });
+                return true;
+            }
+            catch
+            {
+                return remoteDeleted;
+            }
+        }
+    }
+
     public class TransferSessionTrace
     {
         private readonly object _lock = new object();
@@ -4099,6 +4321,13 @@ namespace iMShare
         private Border _offlineOptionsBar;
         private Button _btnOfflineExpiry;
         private Button _btnOfflineDownloads;
+        private Button _btnManageOfflineDrops;
+        private Button _btnOfflineAvailable;
+        private List<OfflineDropItem> _lastPeerOfflineDrops = new List<OfflineDropItem>();
+        private long _lastPeerOfflineNowSec = 0;
+        private string _lastPeerOfflineCode = null;
+        private readonly Queue<OfflineDropItem> _offlineBatchQueue = new Queue<OfflineDropItem>();
+        private string _activeOfflineDropId = null;
         private Button _btnCopyUploadCode;
         private volatile bool _isCompressingUpload = false;
         private volatile bool _compressRequestedMidUpload = false;
@@ -4276,6 +4505,7 @@ namespace iMShare
                 {
                     ShowFirstLaunchCodeDialog();
                 }
+                RefreshMyOfflineDropsCountAsync();
             };
 
             CrocInstallerService.AutoCheckAndUpdateOnLaunchSilentAsync();
@@ -4779,8 +5009,27 @@ namespace iMShare
             spCodeCapsule.Children.Add(_lblUploadCodeText);
             spCodeCapsule.Children.Add(_btnCopyUploadCode);
             codeCapsule.Child = spCodeCapsule;
-            topActionBar.Children.Add(codeCapsule);
-            Grid.SetColumn(codeCapsule, 0);
+
+            _btnManageOfflineDrops = new Button
+            {
+                Content = "Drops (0)",
+                Height = 32,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(8, 0, 0, 0),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Visibility = Visibility.Collapsed,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "View and revoke your active offline uploads",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(28, 0, 210, 245), Color.FromArgb(58, 0, 210, 245), Color.FromArgb(90, 0, 210, 245), Color.FromRgb(145, 238, 255), 16)
+            };
+            _btnManageOfflineDrops.Click += (s, e) => OpenMyOfflineDropsModal();
+
+            StackPanel spLeftCodeAndDrops = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            spLeftCodeAndDrops.Children.Add(codeCapsule);
+            spLeftCodeAndDrops.Children.Add(_btnManageOfflineDrops);
+            topActionBar.Children.Add(spLeftCodeAndDrops);
+            Grid.SetColumn(spLeftCodeAndDrops, 0);
 
             _btnRetryUpload = new Button
             {
@@ -5422,9 +5671,24 @@ namespace iMShare
                 }
             };
 
+            _btnOfflineAvailable = new Button
+            {
+                Content = "📦 0 offline",
+                Height = 26,
+                Padding = new Thickness(11, 0, 11, 0),
+                Margin = new Thickness(4, 0, 4, 0),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Visibility = Visibility.Collapsed,
+                ToolTip = "Click to pick from friend's active offline uploads",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(35, 0, 210, 245), Color.FromArgb(75, 0, 210, 245), Color.FromArgb(115, 0, 210, 245), Color.FromRgb(150, 242, 255), 13)
+            };
+            _btnOfflineAvailable.Click += (s, e) => OpenOfflinePickerForPeer();
+
             spDlTopCenter.Children.Add(_downloadSuccessCard);
             spDlTopCenter.Children.Add(_btnQuickSaveFriend);
             spDlTopCenter.Children.Add(_btnRetryDownload);
+            spDlTopCenter.Children.Add(_btnOfflineAvailable);
             dlTopStrip.Children.Add(spDlTopCenter);
             Grid.SetColumn(spDlTopCenter, 1);
 
@@ -6817,6 +7081,80 @@ namespace iMShare
             menu.IsOpen = true;
         }
 
+        private void RefreshMyOfflineDropsCountAsync()
+        {
+            string myCode = (_settingsService != null && _settingsService.Settings != null) ? _settingsService.Settings.code : null;
+            if (string.IsNullOrEmpty(myCode)) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                long nowSec;
+                var drops = OfflineDropService.ListDropsSync(myCode, out nowSec);
+                int count = drops != null ? drops.Count : 0;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_btnManageOfflineDrops != null)
+                        {
+                            _btnManageOfflineDrops.Content = "Drops (" + count + ")";
+                            _btnManageOfflineDrops.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                        }
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void OpenMyOfflineDropsModal()
+        {
+            string myCode = (_settingsService != null && _settingsService.Settings != null) ? _settingsService.Settings.code : null;
+            if (string.IsNullOrEmpty(myCode)) return;
+            string crocBin = CrocInstallerService.FindCrocBinary();
+            var dlg = new OfflineDropsDialog(myCode, crocBin, delegate { RefreshMyOfflineDropsCountAsync(); }) { Owner = this };
+            dlg.ShowDialog();
+            RefreshMyOfflineDropsCountAsync();
+        }
+
+        private void OpenOfflinePickerForPeer()
+        {
+            if (_lastPeerOfflineDrops == null || _lastPeerOfflineDrops.Count == 0) return;
+            var dlg = new OfflinePickerDialog(_lastPeerOfflineCode ?? "", _lastPeerOfflineDrops, _lastPeerOfflineNowSec) { Owner = this };
+            if (dlg.ShowDialog() == true && dlg.SelectedDrops != null && dlg.SelectedDrops.Count > 0)
+            {
+                StartOfflineBatchDownload(dlg.SelectedDrops);
+            }
+        }
+
+        private void StartOfflineBatchDownload(List<OfflineDropItem> drops)
+        {
+            if (drops == null || drops.Count == 0) return;
+            _offlineBatchQueue.Clear();
+            foreach (var d in drops)
+            {
+                if (d != null) _offlineBatchQueue.Enqueue(d);
+            }
+            StartNextQueuedOfflineDownload();
+        }
+
+        private void StartNextQueuedOfflineDownload()
+        {
+            if (_offlineBatchQueue.Count == 0) return;
+            var next = _offlineBatchQueue.Dequeue();
+            if (next == null) return;
+            string tok = !string.IsNullOrEmpty(next.store_token) ? next.store_token : next.share_url;
+            if (string.IsNullOrEmpty(tok))
+            {
+                StartNextQueuedOfflineDownload();
+                return;
+            }
+            _activeOfflineDropId = next.drop_id;
+            if (_txtDownloadCode != null && !string.IsNullOrEmpty(_lastPeerOfflineCode))
+            {
+                _txtDownloadCode.Text = _lastPeerOfflineCode;
+            }
+            StartDownloadWithCode(tok, false, next.drop_id, next.file_name);
+        }
+
         private void UpdateStatusPillTooltip()
         {
             if (_statusPillBorder == null) return;
@@ -7577,6 +7915,7 @@ namespace iMShare
                                 _senderNudgeRestart = false;
                                 string capturedToken = null;
                                 string capturedUrl = null;
+                                string capturedRevokeId = null;
                                 bool nextLineIsToken = false;
 
                                 using (var proc = new Process { StartInfo = storePsi })
@@ -7612,6 +7951,11 @@ namespace iMShare
                                         else if (plain.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && plain.IndexOf("/s/", StringComparison.OrdinalIgnoreCase) >= 0 && !plain.Contains(" "))
                                         {
                                             capturedUrl = plain;
+                                        }
+                                        else if (plain.IndexOf("--revoke", StringComparison.OrdinalIgnoreCase) >= 0)
+                                        {
+                                            var mRev = Regex.Match(plain, @"--revoke\s+([^\s""']+)");
+                                            if (mRev.Success) capturedRevokeId = mRev.Groups[1].Value;
                                         }
                                         ParseUploadProgress(plain);
                                     };
@@ -7657,6 +8001,35 @@ namespace iMShare
                                         lock (_lastStoreTokens) { _lastStoreTokens[code] = shareVal; }
                                         AppendUploadLog("\n[Offline Drop Link]: " + offlineShareLink + "\n");
                                         if (!string.IsNullOrEmpty(capturedToken)) AppendUploadLog("[Offline Drop Token]: " + capturedToken + "\n");
+                                        if (string.IsNullOrEmpty(capturedRevokeId) && !string.IsNullOrEmpty(capturedUrl))
+                                        {
+                                            capturedRevokeId = OfflineDropService.ExtractRevokeIdFromUrl(capturedUrl);
+                                        }
+                                        if (offlineMode)
+                                        {
+                                            long totalDropBytes = 0;
+                                            foreach (var rf in regularFiles)
+                                            {
+                                                try { if (File.Exists(rf)) totalDropBytes += new FileInfo(rf).Length; } catch { }
+                                            }
+                                            string dropDisplayName = regularFiles.Count == 1
+                                                ? Path.GetFileName(regularFiles[0])
+                                                : (regularFiles.Count + " files");
+                                            long nowEpoch = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+                                            long expEpoch = nowEpoch + OfflineDropService.ParseDurationSeconds(offlineExpiry);
+                                            string dropId = !string.IsNullOrEmpty(capturedRevokeId) ? capturedRevokeId : Guid.NewGuid().ToString("N");
+                                            OfflineDropService.PublishDropAsync(code, new OfflineDropItem
+                                            {
+                                                drop_id = dropId,
+                                                file_name = dropDisplayName,
+                                                file_size_bytes = totalDropBytes,
+                                                share_url = offlineShareLink,
+                                                store_token = capturedToken ?? "",
+                                                revoke_id = capturedRevokeId ?? "",
+                                                max_downloads = offlineDownloads,
+                                                expires_at_sec = expEpoch
+                                            }, delegate { RefreshMyOfflineDropsCountAsync(); });
+                                        }
                                         if (!offlineMode && _uploadSignalService != null)
                                         {
                                             _uploadSignalService.SendSignalAsync(new TransferSignalMessage
@@ -8420,11 +8793,12 @@ namespace iMShare
         #region Download Logic
         private void StartDownload()
         {
+            _offlineBatchQueue.Clear();
             string code = _txtDownloadCode != null ? _txtDownloadCode.Text.Trim() : "";
-            StartDownloadWithCode(code, false);
+            StartDownloadWithCode(code, false, null, null);
         }
 
-        private void StartDownloadWithCode(string code, bool isHotRestart)
+        private void StartDownloadWithCode(string code, bool isHotRestart, string knownOfflineDropId = null, string knownOfflineName = null)
         {
             try
             {
@@ -8484,14 +8858,22 @@ namespace iMShare
                     _peerDownloadCrocVersion = null;
                     _peerDownloadRelay = null;
                     _peerDownloadStoreToken = isDirectStoreToken ? code : null;
+                    _activeOfflineDropId = knownOfflineDropId;
                 }
                 else if (isDirectStoreToken)
                 {
                     _peerDownloadStoreToken = code;
                 }
+                if (!isDirectStoreToken && !isHotRestart && _btnOfflineAvailable != null)
+                {
+                    _btnOfflineAvailable.Visibility = Visibility.Collapsed;
+                }
                 _isDownloadWorking = true;
-                _settingsService.Settings.download_code = code;
-                _settingsService.SaveSettings();
+                if (!isDirectStoreToken)
+                {
+                    _settingsService.Settings.download_code = code;
+                    _settingsService.SaveSettings();
+                }
 
                 if (_btnRetryDownload != null) _btnRetryDownload.Visibility = Visibility.Collapsed;
                 if (_btnQuickSaveFriend != null) _btnQuickSaveFriend.Visibility = Visibility.Collapsed;
@@ -8502,7 +8884,7 @@ namespace iMShare
                     _btnStartDownload.Content = new TextBlock { Text = "•••", FontSize = 11, FontWeight = FontWeights.Bold, Foreground = Brushes.White };
                 }
 
-                SetDownloadStatus("Connecting to sender...", Color.FromRgb(0, 180, 216));
+                SetDownloadStatus(!string.IsNullOrEmpty(knownOfflineName) ? ("Downloading " + knownOfflineName + "...") : "Connecting to sender...", Color.FromRgb(0, 180, 216));
                 _dotTimer.Start();
             }
             catch (Exception ex)
@@ -8541,12 +8923,88 @@ namespace iMShare
                     });
                 }
 
-                // Wait up to 1600ms for sender's relay hello/replay from WebSocket before spawning croc
-                for (int w = 0; w < 64; w++)
+                List<OfflineDropItem> peerOfflineDrops = null;
+                long peerOfflineNow = 0;
+                ManualResetEventSlim offlineFetchDone = new ManualResetEventSlim(false);
+                bool isDirectStoreArg = code.StartsWith("croc-store-v1", StringComparison.OrdinalIgnoreCase)
+                    || (code.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && code.IndexOf("/s/", StringComparison.OrdinalIgnoreCase) >= 0);
+                bool shouldCheckPeerOffline = !isDirectStoreArg && !isHotRestart;
+
+                if (shouldCheckPeerOffline)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try { peerOfflineDrops = OfflineDropService.ListDropsSync(code, out peerOfflineNow); }
+                        catch { peerOfflineDrops = new List<OfflineDropItem>(); }
+                        finally { offlineFetchDone.Set(); }
+                    });
+                }
+                else
+                {
+                    offlineFetchDone.Set();
+                }
+
+                // Wait up to 1800ms for sender's relay hello/replay from WebSocket before spawning croc
+                for (int w = 0; w < 72; w++)
                 {
                     if (_isDownloadCancelled || mySessionId != _downloadSessionId) break;
                     if (!string.IsNullOrEmpty(_peerDownloadRelay) || !string.IsNullOrEmpty(_peerDownloadStoreToken)) break;
                     Thread.Sleep(25);
+                }
+
+                if (shouldCheckPeerOffline && !_isDownloadCancelled && mySessionId == _downloadSessionId)
+                {
+                    offlineFetchDone.Wait(1200);
+                    if (peerOfflineDrops != null && peerOfflineDrops.Count > 0)
+                    {
+                        _lastPeerOfflineDrops = peerOfflineDrops;
+                        _lastPeerOfflineNowSec = peerOfflineNow;
+                        _lastPeerOfflineCode = code;
+                        int dropCount = peerOfflineDrops.Count;
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            if (_btnOfflineAvailable != null)
+                            {
+                                _btnOfflineAvailable.Content = "📦 " + dropCount + " offline";
+                                _btnOfflineAvailable.Visibility = Visibility.Visible;
+                            }
+                        }));
+
+                        // Online transfer ALWAYS takes priority if sender sent hello/relay!
+                        bool senderIsOnline = !string.IsNullOrEmpty(_peerDownloadRelay) || !string.IsNullOrEmpty(_peerDownloadStoreToken);
+                        if (!senderIsOnline)
+                        {
+                            if (dropCount == 1)
+                            {
+                                var single = peerOfflineDrops[0];
+                                _peerDownloadStoreToken = !string.IsNullOrEmpty(single.store_token) ? single.store_token : single.share_url;
+                                _activeOfflineDropId = single.drop_id;
+                                SetDownloadStatus("Offline drop: " + single.file_name, Color.FromRgb(0, 210, 245));
+                                AppendDownloadLog("\nSender offline — auto-fetching offline drop: " + single.file_name + "\n");
+                            }
+                            else
+                            {
+                                // Multiple offline files: let friend pick 1 or multiple!
+                                Dispatcher.BeginInvoke(new Action(delegate
+                                {
+                                    if (mySessionId != _downloadSessionId) return;
+                                    _isDownloadWorking = false;
+                                    _activeDownloadCode = null;
+                                    _dotTimer.Stop();
+                                    if (_pbDownloadTrack != null) _pbDownloadTrack.Visibility = Visibility.Collapsed;
+                                    if (_spDownloadLiveInfo != null) _spDownloadLiveInfo.Visibility = Visibility.Collapsed;
+                                    if (_btnStartDownload != null)
+                                    {
+                                        _btnStartDownload.Content = UIStyles.CreateDownloadIcon(Brushes.White, 16);
+                                        _btnStartDownload.IsEnabled = true;
+                                    }
+                                    SetDownloadStatus(dropCount + " offline files ready", Color.FromRgb(0, 210, 245));
+                                    OpenOfflinePickerForPeer();
+                                }));
+                                return;
+                            }
+                        }
+                    }
                 }
 
                 int maxGlobalRetries = 8;
@@ -8617,6 +9075,11 @@ namespace iMShare
                                 if (proc.ExitCode == 0)
                                 {
                                     transferSuccess = true;
+                                    if (!string.IsNullOrEmpty(_activeOfflineDropId))
+                                    {
+                                        OfflineDropService.MarkConsumedAsync(_activeOfflineDropId);
+                                        _activeOfflineDropId = null;
+                                    }
                                     if (string.IsNullOrEmpty(downloadedPath) && !string.IsNullOrEmpty(downloadedName))
                                     {
                                         string targetBase = targetDownloadDir ?? Directory.GetCurrentDirectory();
@@ -9040,6 +9503,10 @@ namespace iMShare
                                     string dlToastSize = (!string.IsNullOrEmpty(downloadedSize) && downloadedSize != "N/A") ? (downloadedSize + " • ") : "";
                                     string dlToastDetail = dlToastSize + dlElapsedLabel + (!string.IsNullOrEmpty(openTarget) ? " • Click to open" : "");
                                     ShowDesktopToast(true, downloadedName ?? "Downloaded File", dlToastDetail, openTarget);
+                                }
+                                if (_offlineBatchQueue.Count > 0)
+                                {
+                                    StartNextQueuedOfflineDownload();
                                 }
 
                                 var item = new DownloadHistoryItem
@@ -12065,6 +12532,387 @@ namespace iMShare
             };
             _slideTransform.BeginAnimation(TranslateTransform.XProperty, slideOut);
             card.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+        }
+    }
+
+    public class OfflineDropsDialog : Window
+    {
+        private readonly string _roomCode;
+        private readonly string _crocBin;
+        private readonly Action _onChanged;
+        private StackPanel _spList;
+        private TextBlock _lblEmpty;
+
+        public OfflineDropsDialog(string roomCode, string crocBin, Action onChanged)
+        {
+            _roomCode = roomCode;
+            _crocBin = crocBin;
+            _onChanged = onChanged;
+
+            Title = "Active Offline Drops";
+            Width = 520;
+            Height = 420;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = false;
+            ResizeMode = ResizeMode.NoResize;
+            Background = new SolidColorBrush(Color.FromRgb(21, 24, 34));
+            FontFamily = UIStyles.GetModernFontFamily();
+            UIStyles.ApplyModernControlResources(this, Color.FromRgb(0, 210, 245));
+            SourceInitialized += (s, e) => NativeMethods.ConfigureUnifiedWin11Frame(new WindowInteropHelper(this).Handle);
+
+            var root = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(21, 24, 34)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(65, 0, 210, 245)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(18, 16, 18, 16)
+            };
+            var grid = new Grid();
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var header = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            header.MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) DragMove(); };
+            header.Children.Add(new TextBlock
+            {
+                Text = "My Active Offline Drops",
+                Foreground = Brushes.White,
+                FontSize = 15.5,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var btnClose = new Button
+            {
+                Content = UIStyles.CreateCloseIcon(Brushes.White, 11),
+                Width = 28,
+                Height = 28,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(120, 230, 70, 70), Color.FromArgb(160, 230, 70, 70), Colors.White, 14)
+            };
+            btnClose.Click += (s, e) => Close();
+            header.Children.Add(btnClose);
+            grid.Children.Add(header);
+            Grid.SetRow(header, 0);
+
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            _spList = new StackPanel();
+            _lblEmpty = new TextBlock
+            {
+                Text = "Loading active offline drops...",
+                Foreground = new SolidColorBrush(Color.FromRgb(150, 168, 196)),
+                FontSize = 12.5,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 40, 0, 0)
+            };
+            _spList.Children.Add(_lblEmpty);
+            scroll.Content = _spList;
+            grid.Children.Add(scroll);
+            Grid.SetRow(scroll, 1);
+
+            var btnDone = new Button
+            {
+                Content = "Done",
+                Height = 32,
+                Width = 96,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 12, 0, 0),
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(45, 0, 210, 245), Color.FromArgb(85, 0, 210, 245), Color.FromArgb(120, 0, 210, 245), Colors.White, 16)
+            };
+            btnDone.Click += (s, e) => Close();
+            grid.Children.Add(btnDone);
+            Grid.SetRow(btnDone, 2);
+
+            root.Child = grid;
+            Content = root;
+            Loaded += (s, e) => LoadDropsAsync();
+        }
+
+        private void LoadDropsAsync()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                long nowSec;
+                var drops = OfflineDropService.ListDropsSync(_roomCode, out nowSec);
+                Dispatcher.BeginInvoke(new Action(delegate { RenderDrops(drops, nowSec); }));
+            });
+        }
+
+        private void RenderDrops(List<OfflineDropItem> drops, long nowSec)
+        {
+            _spList.Children.Clear();
+            if (drops == null || drops.Count == 0)
+            {
+                _lblEmpty.Text = "No active offline uploads.";
+                _spList.Children.Add(_lblEmpty);
+                return;
+            }
+            foreach (var d in drops)
+            {
+                var item = d;
+                var card = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Background = new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Margin = new Thickness(0, 0, 0, 8)
+                };
+                var row = new Grid();
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                info.Children.Add(new TextBlock
+                {
+                    Text = item.file_name,
+                    Foreground = Brushes.White,
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                info.Children.Add(new TextBlock
+                {
+                    Text = SettingsService.FormatFileSize(item.file_size_bytes) + "  •  " + item.RemainingDownloads + "/" + item.max_downloads + " downloads left  •  " + item.FormatRemainingTime(nowSec),
+                    Foreground = new SolidColorBrush(Color.FromRgb(155, 175, 205)),
+                    FontSize = 11.5,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+                row.Children.Add(info);
+                Grid.SetColumn(info, 0);
+
+                var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+                var btnCopy = new Button
+                {
+                    Content = "Copy",
+                    Height = 26,
+                    Padding = new Thickness(10, 0, 10, 0),
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(30, 0, 210, 245), Color.FromArgb(65, 0, 210, 245), Color.FromArgb(95, 0, 210, 245), Color.FromRgb(165, 240, 255), 13)
+                };
+                btnCopy.Click += (s, e) =>
+                {
+                    try { Clipboard.SetText(item.share_url); btnCopy.Content = "Copied"; } catch { }
+                };
+                actions.Children.Add(btnCopy);
+
+                var btnRevoke = new Button
+                {
+                    Content = "Revoke",
+                    Height = 26,
+                    Padding = new Thickness(10, 0, 10, 0),
+                    Margin = new Thickness(6, 0, 0, 0),
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(45, 230, 70, 70), Color.FromArgb(95, 230, 70, 70), Color.FromArgb(145, 230, 70, 70), Color.FromRgb(255, 195, 195), 13)
+                };
+                btnRevoke.Click += (s, e) =>
+                {
+                    btnRevoke.IsEnabled = false;
+                    btnRevoke.Content = "...";
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        OfflineDropService.RevokeDropSync(item.drop_id, item.revoke_id, _crocBin);
+                        if (_onChanged != null) { try { _onChanged(); } catch { } }
+                        LoadDropsAsync();
+                    });
+                };
+                actions.Children.Add(btnRevoke);
+
+                row.Children.Add(actions);
+                Grid.SetColumn(actions, 1);
+                card.Child = row;
+                _spList.Children.Add(card);
+            }
+        }
+    }
+
+    public class OfflinePickerDialog : Window
+    {
+        public List<OfflineDropItem> SelectedDrops { get; private set; }
+        private readonly List<CheckBox> _checks = new List<CheckBox>();
+        private Button _btnDownload;
+
+        public OfflinePickerDialog(string friendCode, List<OfflineDropItem> drops, long nowSec)
+        {
+            SelectedDrops = new List<OfflineDropItem>();
+            Title = "Offline Files Available";
+            Width = 500;
+            Height = 420;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = false;
+            ResizeMode = ResizeMode.NoResize;
+            Background = new SolidColorBrush(Color.FromRgb(21, 24, 34));
+            FontFamily = UIStyles.GetModernFontFamily();
+            UIStyles.ApplyModernControlResources(this, Color.FromRgb(0, 210, 245));
+            SourceInitialized += (s, e) => NativeMethods.ConfigureUnifiedWin11Frame(new WindowInteropHelper(this).Handle);
+
+            var root = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(21, 24, 34)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(65, 0, 210, 245)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(18, 16, 18, 16)
+            };
+            var grid = new Grid();
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var header = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            header.MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) DragMove(); };
+            var spTitle = new StackPanel();
+            spTitle.Children.Add(new TextBlock
+            {
+                Text = "Offline Files from " + (string.IsNullOrEmpty(friendCode) ? "Friend" : friendCode),
+                Foreground = Brushes.White,
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold
+            });
+            spTitle.Children.Add(new TextBlock
+            {
+                Text = "Pick one or multiple files to download now",
+                Foreground = new SolidColorBrush(Color.FromRgb(150, 170, 200)),
+                FontSize = 11.5,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            header.Children.Add(spTitle);
+            var btnClose = new Button
+            {
+                Content = UIStyles.CreateCloseIcon(Brushes.White, 11),
+                Width = 28,
+                Height = 28,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(120, 230, 70, 70), Color.FromArgb(160, 230, 70, 70), Colors.White, 14)
+            };
+            btnClose.Click += (s, e) => { DialogResult = false; Close(); };
+            header.Children.Add(btnClose);
+            grid.Children.Add(header);
+            Grid.SetRow(header, 0);
+
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var spList = new StackPanel();
+            if (drops != null)
+            {
+                foreach (var d in drops)
+                {
+                    var item = d;
+                    var card = new Border
+                    {
+                        CornerRadius = new CornerRadius(10),
+                        Background = new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)),
+                        BorderBrush = new SolidColorBrush(Color.FromArgb(26, 255, 255, 255)),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(12, 9, 12, 9),
+                        Margin = new Thickness(0, 0, 0, 8),
+                        Cursor = Cursors.Hand
+                    };
+                    var row = new Grid();
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                    var chk = new CheckBox
+                    {
+                        IsChecked = true,
+                        Tag = item,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 10, 0)
+                    };
+                    chk.Checked += (s, e) => UpdateBtnCount();
+                    chk.Unchecked += (s, e) => UpdateBtnCount();
+                    _checks.Add(chk);
+                    row.Children.Add(chk);
+                    Grid.SetColumn(chk, 0);
+
+                    var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = item.file_name,
+                        Foreground = Brushes.White,
+                        FontSize = 13,
+                        FontWeight = FontWeights.SemiBold,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = SettingsService.FormatFileSize(item.file_size_bytes) + "  •  " + item.RemainingDownloads + " downloads left  •  " + item.FormatRemainingTime(nowSec),
+                        Foreground = new SolidColorBrush(Color.FromRgb(155, 175, 205)),
+                        FontSize = 11.5,
+                        Margin = new Thickness(0, 2, 0, 0)
+                    });
+                    row.Children.Add(info);
+                    Grid.SetColumn(info, 1);
+
+                    card.MouseLeftButtonDown += (s, e) =>
+                    {
+                        if (e.OriginalSource == chk) return;
+                        chk.IsChecked = !(chk.IsChecked == true);
+                    };
+                    card.Child = row;
+                    spList.Children.Add(card);
+                }
+            }
+            scroll.Content = spList;
+            grid.Children.Add(scroll);
+            Grid.SetRow(scroll, 1);
+
+            var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 12, 0, 0) };
+            var btnCancel = new Button
+            {
+                Content = "Cancel",
+                Height = 32,
+                Padding = new Thickness(16, 0, 16, 0),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(45, 255, 255, 255), Color.FromArgb(70, 255, 255, 255), Color.FromRgb(210, 222, 240), 16)
+            };
+            btnCancel.Click += (s, e) => { DialogResult = false; Close(); };
+            footer.Children.Add(btnCancel);
+
+            _btnDownload = new Button
+            {
+                Content = "Download Selected",
+                Height = 32,
+                Padding = new Thickness(18, 0, 18, 0),
+                Margin = new Thickness(8, 0, 0, 0),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(65, 0, 210, 245), Color.FromArgb(105, 0, 210, 245), Color.FromArgb(145, 0, 210, 245), Colors.White, 16)
+            };
+            _btnDownload.Click += (s, e) =>
+            {
+                SelectedDrops.Clear();
+                foreach (var c in _checks)
+                {
+                    if (c.IsChecked == true && c.Tag is OfflineDropItem) SelectedDrops.Add((OfflineDropItem)c.Tag);
+                }
+                DialogResult = SelectedDrops.Count > 0;
+                Close();
+            };
+            footer.Children.Add(_btnDownload);
+            UpdateBtnCount();
+
+            grid.Children.Add(footer);
+            Grid.SetRow(footer, 2);
+
+            root.Child = grid;
+            Content = root;
+        }
+
+        private void UpdateBtnCount()
+        {
+            if (_btnDownload == null) return;
+            int cnt = 0;
+            foreach (var c in _checks) { if (c.IsChecked == true) cnt++; }
+            _btnDownload.Content = cnt > 0 ? ("Download Selected (" + cnt + ")") : "Select files";
+            _btnDownload.IsEnabled = cnt > 0;
         }
     }
     #endregion
