@@ -643,6 +643,9 @@ namespace iMShare
         public bool show_toast_notifications { get; set; }
         public bool play_notification_sound { get; set; }
         public string download_conflict_policy { get; set; }
+        public bool offline_store_enabled { get; set; }
+        public string offline_store_expiration { get; set; }
+        public int offline_store_downloads { get; set; }
 
         public AppSettings()
         {
@@ -654,6 +657,9 @@ namespace iMShare
             show_toast_notifications = true;
             play_notification_sound = true;
             download_conflict_policy = "overwrite";
+            offline_store_enabled = false;
+            offline_store_expiration = "30d";
+            offline_store_downloads = 1000;
         }
     }
 
@@ -4089,6 +4095,10 @@ namespace iMShare
         private int _uploadSessionId = 0;
         private TextBlock _lblUploadFileName;
         private Button _btnCompressToggle;
+        private Button _btnOfflineToggle;
+        private Border _offlineOptionsBar;
+        private Button _btnOfflineExpiry;
+        private Button _btnOfflineDownloads;
         private Button _btnCopyUploadCode;
         private volatile bool _isCompressingUpload = false;
         private volatile bool _compressRequestedMidUpload = false;
@@ -4721,6 +4731,7 @@ namespace iMShare
 
             Grid uploadMainGrid = new Grid { Margin = new Thickness(0, 2, 0, 0) };
             uploadMainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Minimal Grouped Top Bar
+            uploadMainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Offline Drop Options Bar (Hidden when OFF)
             uploadMainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Active Transfer Card (Progressive: Collapsed when idle)
             uploadMainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Queue Header (Collapsed when empty)
             uploadMainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Single Clean Drop/Queue Canvas
@@ -4821,6 +4832,19 @@ namespace iMShare
             UpdateCompressToggleVisual();
             spUploadActions.Children.Add(_btnCompressToggle);
 
+            _btnOfflineToggle = new Button
+            {
+                Content = "Offline: OFF",
+                Height = 25,
+                Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(3, 0, 0, 0),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                ToolTip = "Offline Drop — upload now, shut down PC, friends download later"
+            };
+            _btnOfflineToggle.Click += (s, e) => OnOfflineToggleClick();
+            spUploadActions.Children.Add(_btnOfflineToggle);
+
             _btnMergeUpload = new Button
             {
                 Content = "Merge",
@@ -4856,6 +4880,83 @@ namespace iMShare
 
             uploadMainGrid.Children.Add(topActionBar);
             Grid.SetRow(topActionBar, 0);
+
+            // Progressive Offline Drop Options Bar (Hidden when Offline: OFF)
+            _offlineOptionsBar = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(20, 0, 210, 245)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(46, 0, 210, 245)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 6, 8, 6),
+                Margin = new Thickness(0, 0, 0, 10),
+                Visibility = Visibility.Collapsed
+            };
+            Grid gOfflineBar = new Grid();
+            gOfflineBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gOfflineBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel spOffInfo = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            spOffInfo.Children.Add(new System.Windows.Shapes.Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = new SolidColorBrush(Color.FromRgb(0, 210, 245)),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            spOffInfo.Children.Add(new TextBlock
+            {
+                Text = "Offline Drop",
+                Foreground = new SolidColorBrush(Color.FromRgb(220, 242, 255)),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            spOffInfo.Children.Add(new TextBlock
+            {
+                Text = "  •  Shut down PC after upload (Max 1 GiB)",
+                Foreground = new SolidColorBrush(Color.FromRgb(140, 165, 195)),
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            gOfflineBar.Children.Add(spOffInfo);
+            Grid.SetColumn(spOffInfo, 0);
+
+            StackPanel spOffDropdowns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _btnOfflineExpiry = new Button
+            {
+                Content = "Expires: " + GetSafeOfflineExpiration() + " ▾",
+                Height = 25,
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                ToolTip = "Select how long the offline file stays available",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(26, 255, 255, 255), Color.FromArgb(48, 0, 210, 245), Color.FromArgb(75, 0, 210, 245), Color.FromRgb(225, 240, 255), 7)
+            };
+            _btnOfflineExpiry.Click += (s, e) => ShowOfflineExpiryMenu();
+            spOffDropdowns.Children.Add(_btnOfflineExpiry);
+
+            _btnOfflineDownloads = new Button
+            {
+                Content = "Downloads: " + GetSafeOfflineDownloads() + " ▾",
+                Height = 25,
+                Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(6, 0, 0, 0),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                ToolTip = "Select maximum number of downloads allowed",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(26, 255, 255, 255), Color.FromArgb(48, 0, 210, 245), Color.FromArgb(75, 0, 210, 245), Color.FromRgb(225, 240, 255), 7)
+            };
+            _btnOfflineDownloads.Click += (s, e) => ShowOfflineDownloadsMenu();
+            spOffDropdowns.Children.Add(_btnOfflineDownloads);
+
+            gOfflineBar.Children.Add(spOffDropdowns);
+            Grid.SetColumn(spOffDropdowns, 1);
+            _offlineOptionsBar.Child = gOfflineBar;
+            uploadMainGrid.Children.Add(_offlineOptionsBar);
+            Grid.SetRow(_offlineOptionsBar, 1);
+            UpdateOfflineToggleVisual();
 
             // Progressive Active Transfer Card (Hidden until transferring or complete!)
             _activeUploadCard = new Border
@@ -5007,7 +5108,7 @@ namespace iMShare
             _activeUploadCard.Child = spActive;
 
             uploadMainGrid.Children.Add(_activeUploadCard);
-            Grid.SetRow(_activeUploadCard, 1);
+            Grid.SetRow(_activeUploadCard, 2);
 
             // Progressive Queue Header (Hidden when empty)
             _queueHeaderBar = new Border
@@ -5025,7 +5126,7 @@ namespace iMShare
             };
             _queueHeaderBar.Child = _lblQueueHeader;
             uploadMainGrid.Children.Add(_queueHeaderBar);
-            Grid.SetRow(_queueHeaderBar, 2);
+            Grid.SetRow(_queueHeaderBar, 3);
 
             // Unified Minimalist Drop & Queue Surface (No double nested boxes!)
             SolidColorBrush dropBgNormal = new SolidColorBrush(Color.FromArgb(14, 255, 255, 255));
@@ -5136,7 +5237,7 @@ namespace iMShare
 
             _queueDropContainer.Child = gQueueRoot;
             uploadMainGrid.Children.Add(_queueDropContainer);
-            Grid.SetRow(_queueDropContainer, 3);
+            Grid.SetRow(_queueDropContainer, 4);
 
             _uploadGrid.Children.Add(uploadMainGrid);
             RefreshUploadQueueUI();
@@ -5652,7 +5753,7 @@ namespace iMShare
                     if (Clipboard.ContainsText())
                     {
                         string clipText = (Clipboard.GetText() ?? "").Trim();
-                        if (clipText.Length >= 6 && clipText.Length <= 80 && !clipText.Contains("\n") && !clipText.Contains("\r") && !clipText.Contains(" "))
+                        if (clipText.Length >= 6 && clipText.Length <= 512 && !clipText.Contains("\n") && !clipText.Contains("\r") && !clipText.Contains(" "))
                         {
                             if (_txtDownloadCode != null) _txtDownloadCode.Text = clipText;
                             SetDownloadStatus("Code pasted!", Color.FromRgb(0, 210, 245), "Press Enter to download", "📋", false);
@@ -6560,6 +6661,162 @@ namespace iMShare
             }
         }
 
+        private string GetSafeOfflineExpiration()
+        {
+            string val = (_settingsService != null && _settingsService.Settings != null) ? _settingsService.Settings.offline_store_expiration : null;
+            if (string.IsNullOrEmpty(val)) return "30d";
+            return val.Trim();
+        }
+
+        private int GetSafeOfflineDownloads()
+        {
+            int val = (_settingsService != null && _settingsService.Settings != null) ? _settingsService.Settings.offline_store_downloads : 0;
+            if (val <= 0 || val > 1000) return 1000;
+            return val;
+        }
+
+        private void UpdateOfflineToggleVisual()
+        {
+            bool enabled = _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.offline_store_enabled;
+            if (_btnOfflineToggle != null)
+            {
+                _btnOfflineToggle.Content = enabled ? "Offline: ON" : "Offline: OFF";
+                if (enabled)
+                {
+                    _btnOfflineToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(65, 0, 210, 245), Color.FromArgb(105, 0, 210, 245), Color.FromArgb(145, 0, 210, 245), Colors.White, 6);
+                }
+                else
+                {
+                    _btnOfflineToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(24, 255, 255, 255), Color.FromArgb(42, 255, 255, 255), Color.FromRgb(185, 198, 222), 6);
+                }
+            }
+            if (_offlineOptionsBar != null)
+            {
+                _offlineOptionsBar.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (_btnOfflineExpiry != null)
+            {
+                _btnOfflineExpiry.Content = "Expires: " + GetSafeOfflineExpiration() + " ▾";
+            }
+            if (_btnOfflineDownloads != null)
+            {
+                _btnOfflineDownloads.Content = "Downloads: " + GetSafeOfflineDownloads() + " ▾";
+            }
+        }
+
+        private void OnOfflineToggleClick()
+        {
+            if (_settingsService == null || _settingsService.Settings == null) return;
+            _settingsService.Settings.offline_store_enabled = !_settingsService.Settings.offline_store_enabled;
+            if (string.IsNullOrEmpty(_settingsService.Settings.offline_store_expiration)) _settingsService.Settings.offline_store_expiration = "30d";
+            if (_settingsService.Settings.offline_store_downloads <= 0 || _settingsService.Settings.offline_store_downloads > 1000) _settingsService.Settings.offline_store_downloads = 1000;
+            _settingsService.SaveSettings();
+            UpdateOfflineToggleVisual();
+        }
+
+        private ContextMenu CreateDarkDropdownMenu()
+        {
+            var menu = new ContextMenu
+            {
+                Background = new SolidColorBrush(Color.FromRgb(24, 30, 44)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(80, 0, 210, 245)),
+                BorderThickness = new Thickness(1),
+                Foreground = Brushes.White,
+                Padding = new Thickness(4),
+                FontFamily = UIStyles.GetModernFontFamily()
+            };
+            try
+            {
+                var template = System.Windows.Markup.XamlReader.Parse(
+                    "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='ContextMenu'>" +
+                    "<Border Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='1' CornerRadius='10' Padding='4'>" +
+                    "<StackPanel IsItemsHost='True' KeyboardNavigation.DirectionalNavigation='Cycle'/>" +
+                    "</Border></ControlTemplate>") as ControlTemplate;
+                if (template != null) menu.Template = template;
+            }
+            catch { }
+            return menu;
+        }
+
+        private MenuItem CreateDarkMenuItem(string label, bool isSelected, RoutedEventHandler onClick)
+        {
+            var item = new MenuItem
+            {
+                Header = (isSelected ? "✓  " : "    ") + label,
+                Foreground = isSelected ? new SolidColorBrush(Color.FromRgb(125, 232, 255)) : new SolidColorBrush(Color.FromRgb(225, 234, 248)),
+                Background = Brushes.Transparent,
+                FontSize = 12,
+                FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal,
+                Padding = new Thickness(10, 6, 14, 6),
+                Cursor = Cursors.Hand
+            };
+            try
+            {
+                var itemTpl = System.Windows.Markup.XamlReader.Parse(
+                    "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='MenuItem'>" +
+                    "<Border x:Name='bd' Background='Transparent' CornerRadius='6' Padding='{TemplateBinding Padding}'>" +
+                    "<ContentPresenter ContentSource='Header' VerticalAlignment='Center'/>" +
+                    "</Border>" +
+                    "<ControlTemplate.Triggers>" +
+                    "<Trigger Property='IsHighlighted' Value='True'><Setter TargetName='bd' Property='Background' Value='#2600D2F5'/></Trigger>" +
+                    "</ControlTemplate.Triggers></ControlTemplate>") as ControlTemplate;
+                if (itemTpl != null) item.Template = itemTpl;
+            }
+            catch { }
+            item.Click += onClick;
+            return item;
+        }
+
+        private void ShowOfflineExpiryMenu()
+        {
+            if (_btnOfflineExpiry == null) return;
+            var menu = CreateDarkDropdownMenu();
+            string cur = GetSafeOfflineExpiration();
+            string[] values = { "30d", "7d", "3d", "1d", "12h", "1h" };
+            string[] labels = { "30 days (Max)", "7 days", "3 days", "24 hours", "12 hours", "1 hour" };
+            for (int i = 0; i < values.Length; i++)
+            {
+                string v = values[i];
+                menu.Items.Add(CreateDarkMenuItem(labels[i], string.Equals(cur, v, StringComparison.OrdinalIgnoreCase), (s, e) =>
+                {
+                    if (_settingsService != null && _settingsService.Settings != null)
+                    {
+                        _settingsService.Settings.offline_store_expiration = v;
+                        _settingsService.SaveSettings();
+                        UpdateOfflineToggleVisual();
+                    }
+                }));
+            }
+            menu.PlacementTarget = _btnOfflineExpiry;
+            menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+            menu.IsOpen = true;
+        }
+
+        private void ShowOfflineDownloadsMenu()
+        {
+            if (_btnOfflineDownloads == null) return;
+            var menu = CreateDarkDropdownMenu();
+            int cur = GetSafeOfflineDownloads();
+            int[] values = { 1000, 100, 10, 5, 1 };
+            string[] labels = { "1000 downloads (Max)", "100 downloads", "10 downloads", "5 downloads", "1 download" };
+            for (int i = 0; i < values.Length; i++)
+            {
+                int v = values[i];
+                menu.Items.Add(CreateDarkMenuItem(labels[i], cur == v, (s, e) =>
+                {
+                    if (_settingsService != null && _settingsService.Settings != null)
+                    {
+                        _settingsService.Settings.offline_store_downloads = v;
+                        _settingsService.SaveSettings();
+                        UpdateOfflineToggleVisual();
+                    }
+                }));
+            }
+            menu.PlacementTarget = _btnOfflineDownloads;
+            menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+            menu.IsOpen = true;
+        }
+
         private void UpdateStatusPillTooltip()
         {
             if (_statusPillBorder == null) return;
@@ -6682,8 +6939,9 @@ namespace iMShare
         private void StartUploadWithCompressionPipeline(List<string> rawPaths, string code, bool skipCompression)
         {
             bool manualZip = _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.compress_before_upload;
+            bool offlineAutoZip = _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.offline_store_enabled && rawPaths != null && (rawPaths.Count > 100 || rawPaths.Any(p => Directory.Exists(p)));
             bool smartAutoZip = !manualZip && _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.auto_zip_large_batches && ShouldAutoZipBatch(rawPaths);
-            if (skipCompression || (!manualZip && !smartAutoZip))
+            if (skipCompression || (!manualZip && !smartAutoZip && !offlineAutoZip))
             {
                 StartUploadWorker(rawPaths, code, true);
                 return;
@@ -7218,14 +7476,27 @@ namespace iMShare
                 bool transferSuccess = false;
                 bool triedMidTransferUpdate = false;
                 string peerOverrideBin = null;
+                bool offlineMode = _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.offline_store_enabled;
+                string offlineShareLink = null;
+                int offlineDownloads = offlineMode ? GetSafeOfflineDownloads() : 1;
+                string offlineExpiry = offlineMode ? GetSafeOfflineExpiration() : "2h";
 
                 while (globalRetry < maxGlobalRetries && !_isUploadCancelled && mySessionId == _uploadSessionId && !transferSuccess)
                 {
                     bool anyPort9009;
-                    var strategies = CrocProcessManager.BuildTransferStrategies(_settingsService.Settings, true, null, out anyPort9009);
-                    trace.MarkRelayProbed(CrocProcessManager.GetRelayRttSnapshotJson());
+                    var strategies = offlineMode
+                        ? new List<RelayStrategy>
+                        {
+                            new RelayStrategy("Offline Drop (HTTPS)", null)
+                            {
+                                UseStoreMode = true,
+                                ClearProxyEnv = true
+                            }
+                        }
+                        : CrocProcessManager.BuildTransferStrategies(_settingsService.Settings, true, null, out anyPort9009);
+                    if (!offlineMode) trace.MarkRelayProbed(CrocProcessManager.GetRelayRttSnapshotJson());
 
-                    if (_peerUploadNeedsHttps)
+                    if (!offlineMode && _peerUploadNeedsHttps)
                     {
                         var storeOnly = strategies.Where(s => s.UseStoreMode).ToList();
                         if (storeOnly.Count > 0) strategies = storeOnly;
@@ -7285,7 +7556,10 @@ namespace iMShare
 
                                 if (regularFiles.Count == 0) continue;
 
-                                var storeArgs = new StringBuilder("--yes --ignore-stdin --no-update-check send --store --store-downloads 1 --store-expiration 2h ");
+                                var storeArgs = new StringBuilder(string.Format(
+                                    "--yes --ignore-stdin --no-update-check send --store --store-downloads {0} --store-expiration {1} ",
+                                    offlineDownloads,
+                                    offlineExpiry));
                                 foreach (var rf in regularFiles) storeArgs.Append("\"" + rf + "\" ");
 
                                 var storePsi = new ProcessStartInfo
@@ -7302,6 +7576,7 @@ namespace iMShare
                                 StringBuilder storeOut = new StringBuilder();
                                 _senderNudgeRestart = false;
                                 string capturedToken = null;
+                                string capturedUrl = null;
                                 bool nextLineIsToken = false;
 
                                 using (var proc = new Process { StartInfo = storePsi })
@@ -7333,6 +7608,10 @@ namespace iMShare
                                         else if (plain.StartsWith("croc-", StringComparison.OrdinalIgnoreCase) && plain.Length > 10 && !plain.Contains(" "))
                                         {
                                             capturedToken = plain;
+                                        }
+                                        else if (plain.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && plain.IndexOf("/s/", StringComparison.OrdinalIgnoreCase) >= 0 && !plain.Contains(" "))
+                                        {
+                                            capturedUrl = plain;
                                         }
                                         ParseUploadProgress(plain);
                                     };
@@ -7370,19 +7649,22 @@ namespace iMShare
 
                                     if (_isUploadCancelled || mySessionId != _uploadSessionId) break;
 
-                                    if (proc.ExitCode == 0 && !string.IsNullOrEmpty(capturedToken))
+                                    if (proc.ExitCode == 0 && (!string.IsNullOrEmpty(capturedToken) || !string.IsNullOrEmpty(capturedUrl)))
                                     {
-                                        _activeUploadStoreToken = capturedToken;
-                                        lock (_lastStoreTokens) { _lastStoreTokens[code] = capturedToken; }
-                                        AppendUploadLog("\n[HTTPS Relay Token]: " + capturedToken + "\n");
-                                        if (_uploadSignalService != null)
+                                        string shareVal = !string.IsNullOrEmpty(capturedToken) ? capturedToken : capturedUrl;
+                                        _activeUploadStoreToken = shareVal;
+                                        offlineShareLink = !string.IsNullOrEmpty(capturedUrl) ? capturedUrl : capturedToken;
+                                        lock (_lastStoreTokens) { _lastStoreTokens[code] = shareVal; }
+                                        AppendUploadLog("\n[Offline Drop Link]: " + offlineShareLink + "\n");
+                                        if (!string.IsNullOrEmpty(capturedToken)) AppendUploadLog("[Offline Drop Token]: " + capturedToken + "\n");
+                                        if (!offlineMode && _uploadSignalService != null)
                                         {
                                             _uploadSignalService.SendSignalAsync(new TransferSignalMessage
                                             {
                                                 type = "store_token",
                                                 role = "sender",
                                                 crocVersion = CrocInstallerService.GetInstalledCrocVersion(),
-                                                storeToken = capturedToken
+                                                storeToken = shareVal
                                             });
                                         }
                                         transferSuccess = true;
@@ -7667,12 +7949,17 @@ namespace iMShare
                                 _lastFailedUploadPaths.Clear();
                                 if (_btnRetryUpload != null) _btnRetryUpload.Visibility = Visibility.Collapsed;
                                 SetUploadProgress(100);
-                                SetUploadStatus("Complete!", Color.FromRgb(74, 222, 128));
+                                bool isOfflineSuccess = offlineMode && !string.IsNullOrEmpty(offlineShareLink);
+                                if (isOfflineSuccess)
+                                {
+                                    try { Clipboard.SetText(offlineShareLink); } catch { }
+                                }
+                                SetUploadStatus(isOfflineSuccess ? "Offline link copied!" : "Complete!", Color.FromRgb(74, 222, 128));
                                 PlaySoftNotificationCue();
                                 TriggerSuccessAnimation(
                                     _uploadSuccessCard,
                                     _uploadSuccessScale,
-                                    "Sent " + succName + " • " + upElapsedLabel,
+                                    (isOfflineSuccess ? "Offline link copied • " : "Sent " + succName + " • ") + upElapsedLabel,
                                     _lblUploadSuccessText,
                                     delegate
                                     {
@@ -7684,7 +7971,9 @@ namespace iMShare
                                 if (_settingsService.Settings.show_toast_notifications)
                                 {
                                     bool dupSize = !string.IsNullOrEmpty(succSize) && !string.IsNullOrEmpty(succName) && succName.Contains(succSize);
-                                    string upToastDetail = (!dupSize && !string.IsNullOrEmpty(succSize)) ? (succSize + " • " + upElapsedLabel) : upElapsedLabel;
+                                    string upToastDetail = isOfflineSuccess
+                                        ? "Offline link copied • " + upElapsedLabel
+                                        : ((!dupSize && !string.IsNullOrEmpty(succSize)) ? (succSize + " • " + upElapsedLabel) : upElapsedLabel);
                                     ShowDesktopToast(false, succName, upToastDetail, null);
                                 }
 
@@ -8179,7 +8468,10 @@ namespace iMShare
                 _activeDownloadCode = code;
                 _lastDownloadCode = code;
 
-                if (_downloadSignalService != null)
+                bool isDirectStoreToken = code.StartsWith("croc-store-v1", StringComparison.OrdinalIgnoreCase)
+                    || (code.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && code.IndexOf("/s/", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                if (_downloadSignalService != null && !isDirectStoreToken)
                 {
                     _downloadSignalService.ConnectRoom(code);
                 }
@@ -8191,7 +8483,11 @@ namespace iMShare
                 {
                     _peerDownloadCrocVersion = null;
                     _peerDownloadRelay = null;
-                    _peerDownloadStoreToken = null;
+                    _peerDownloadStoreToken = isDirectStoreToken ? code : null;
+                }
+                else if (isDirectStoreToken)
+                {
+                    _peerDownloadStoreToken = code;
                 }
                 _isDownloadWorking = true;
                 _settingsService.Settings.download_code = code;
@@ -8333,6 +8629,16 @@ namespace iMShare
                         catch (Exception ex)
                         {
                             AppendDownloadLog("\nHTTPS Receive Error: " + ex.Message + "\n");
+                        }
+                        if (transferSuccess)
+                        {
+                            // done
+                        }
+                        else if ((code.StartsWith("croc-store-v1", StringComparison.OrdinalIgnoreCase)
+                            || (code.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && code.IndexOf("/s/", StringComparison.OrdinalIgnoreCase) >= 0)))
+                        {
+                            AppendDownloadLog("\nOffline Drop link/token could not be downloaded (expired or invalid).\n");
+                            break;
                         }
                     }
 

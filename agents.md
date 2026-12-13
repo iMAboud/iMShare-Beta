@@ -142,7 +142,8 @@ dev/
   - Radial Orbit Ring: Compact `"Receive"` + `224x44` full-pill (`CornerRadius 22`) code input with `34x34` circular gradient download button inside dashed `_orbitCanvas` with `minCenterClearance` overlap-proof radial math, dynamic friend nodes (live sending dot + `Copy Code`), and `+` node
   - Progressive Footer: `_pbDownloadTrack` / `_pbDownloadFill` and `_recentSectionBorder` collapsed when idle / empty; Fluent Recent Transfers cards with Explorer open & context menu
 - **Upload View (Progressive Queue Hub & Icon-Only Code Copy)**:
-  - Top Action Strip: Compact `[code <copy-icon-only>]` pill (`CornerRadius 16`, no `"Code"` text; redundant bottom Secret Code card removed) + grouped utility capsule (`Zip: OFF/ON`, conditional `Merge`, conditional `Trash` clear)
+  - Top Action Strip: Compact `[code <copy-icon-only>]` pill (`CornerRadius 16`, no `"Code"` text; redundant bottom Secret Code card removed) + grouped utility capsule (`Zip: OFF/ON`, `Offline: OFF/ON`, conditional `Merge`, conditional `Trash` clear)
+  - Progressive Offline Drop Bar (`_offlineOptionsBar`): Collapsed when `Offline: OFF`; reveals dark Fluent dropdown pills (`Expires: 30d ▾`, `Downloads: 1000 ▾`) when `Offline: ON`
   - Progressive Cards: `_activeUploadCard` and `_queueHeaderBar` collapsed when idle/empty
   - Single Drop Canvas (`_queueDropContainer`): Whisper gradient dashed outline (`_queueDashedRect` collapsed when queue non-empty) + clickable/droppable empty state (`CreateUploadCloudHeroIcon`, left-click browse files, right-click folder, `Ctrl+V` paste; no Upload button) and reorder/remove cards
 
