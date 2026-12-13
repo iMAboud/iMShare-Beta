@@ -448,6 +448,7 @@ namespace iMShare
         public ActiveTransferInfo active_transfer { get; set; }
         public bool compress_before_upload { get; set; }
         public bool auto_upload_diagnostics { get; set; }
+        public string download_conflict_policy { get; set; }
 
         public AppSettings()
         {
@@ -455,6 +456,7 @@ namespace iMShare
             download_history = new List<DownloadHistoryItem>();
             compress_before_upload = false;
             auto_upload_diagnostics = true;
+            download_conflict_policy = "overwrite";
         }
     }
 
@@ -1760,6 +1762,34 @@ namespace iMShare
             return result;
         }
 
+        public static List<string> ReprobeRelaysNow()
+        {
+            lock (_relayCacheLock)
+            {
+                _cachedPublicRelays = null;
+                _probedRelayCache = null;
+                _probedRelayCacheTime = DateTime.MinValue;
+                _lastRelayRtts.Clear();
+            }
+            var pool = DiscoverPublicRelays();
+            return ProbeReachableRelays(pool, 2000);
+        }
+
+        public static string GetFormattedRelayHealth()
+        {
+            var lines = new List<string>();
+            lock (_relayCacheLock)
+            {
+                var ordered = _lastRelayRtts.OrderBy(kv => kv.Value).ToList();
+                foreach (var kv in ordered)
+                {
+                    string statusTag = kv.Value < 120 ? "Fast" : (kv.Value < 260 ? "OK" : "Slow");
+                    lines.Add(string.Format("{0}  —  {1} ms ({2})", kv.Key, kv.Value, statusTag));
+                }
+            }
+            return lines.Count > 0 ? string.Join("\n", lines.ToArray()) : "No relays probed yet (click Re-probe).";
+        }
+
         public static string GetRelayRttSnapshotJson()
         {
             lock (_relayCacheLock)
@@ -2252,6 +2282,56 @@ namespace iMShare
                 }
             }
             catch { }
+        }
+
+        public static bool IsSenderRecentlyActive(string roomCode)
+        {
+            if (string.IsNullOrEmpty(roomCode)) return false;
+            string cleanRoom = Regex.Replace(roomCode, @"[^a-zA-Z0-9_-]", "").ToLowerInvariant();
+            if (string.IsNullOrEmpty(cleanRoom)) return false;
+            try
+            {
+                string topic = "imshare_sig_" + cleanRoom;
+                string url = "https://ntfy.sh/" + topic + "/json?poll=1&since=90s";
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = 2500;
+                req.ReadWriteTimeout = 2500;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var reader = new StreamReader(resp.GetResponseStream()))
+                {
+                    var js = new JavaScriptSerializer();
+                    bool senderActive = false;
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        var env = js.Deserialize<Dictionary<string, object>>(line);
+                        if (env == null) continue;
+                        object evObj;
+                        if (!env.TryGetValue("event", out evObj) || evObj == null || evObj.ToString() != "message") continue;
+                        object msgObj;
+                        if (!env.TryGetValue("message", out msgObj) || msgObj == null) continue;
+                        var sig = js.Deserialize<TransferSignalMessage>(msgObj.ToString());
+                        if (sig == null) continue;
+                        if (!string.Equals(sig.role, "sender", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        if (string.Equals(sig.type, "bye", StringComparison.OrdinalIgnoreCase))
+                        {
+                            senderActive = false;
+                        }
+                        else if (string.Equals(sig.type, "hello", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(sig.type, "relay_update", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(sig.type, "store_token", StringComparison.OrdinalIgnoreCase))
+                        {
+                            senderActive = true;
+                        }
+                    }
+                    return senderActive;
+                }
+            }
+            catch { }
+            return false;
         }
 
         public void SendSignalAsync(TransferSignalMessage msg)
@@ -3354,6 +3434,12 @@ namespace iMShare
         private readonly string _localSessionInstanceId = Guid.NewGuid().ToString("N");
 
         private readonly string _explicitDownloadDir;
+        private string _lastDownloadedTargetPath = null;
+        private readonly Dictionary<string, Ellipse> _friendStatusDots = new Dictionary<string, Ellipse>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, StackPanel> _friendNodes = new Dictionary<string, StackPanel>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _onlineFriendCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private long _lastFriendPollTick = 0;
+        private int _friendPollInFlight = 0;
 
         private readonly List<QueueItemModel> _uploadQueue = new List<QueueItemModel>();
         private readonly List<string> _tempFilesToDelete = new List<string>();
@@ -3385,6 +3471,7 @@ namespace iMShare
 
             Title = "iMShare";
             FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
+            TaskbarItemInfo = new System.Windows.Shell.TaskbarItemInfo();
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
@@ -3483,6 +3570,7 @@ namespace iMShare
                 BorderThickness = new Thickness(1),
                 Margin = new Thickness(12),
                 ClipToBounds = true,
+                AllowDrop = true,
                 Effect = new DropShadowEffect
                 {
                     BlurRadius = 28,
@@ -3491,6 +3579,9 @@ namespace iMShare
                     Color = Colors.Black
                 }
             };
+            _rootBorder.DragEnter += Root_DragEnter;
+            _rootBorder.DragOver += Root_DragOver;
+            _rootBorder.Drop += Root_Drop;
 
             // Main Grid layered with background ambient glows
             Grid rootLayerGrid = new Grid();
@@ -4524,6 +4615,14 @@ namespace iMShare
             };
             _downloadSuccessScale = new ScaleTransform(1.0, 1.0);
             _downloadSuccessCard.RenderTransform = _downloadSuccessScale;
+            _downloadSuccessCard.MouseLeftButtonDown += (s, e) =>
+            {
+                if (!string.IsNullOrEmpty(_lastDownloadedTargetPath))
+                {
+                    OpenInExplorer(_lastDownloadedTargetPath);
+                    e.Handled = true;
+                }
+            };
 
             StackPanel spDlSucc = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             TextBlock tbDlSuccIcon = new TextBlock { Text = "✓  ", Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128)), FontWeight = FontWeights.Bold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center };
@@ -4960,6 +5059,96 @@ namespace iMShare
                 AppLogger.LogException("Upload_Drop", ex);
             }
             e.Handled = true;
+        }
+
+        private void Root_DragEnter(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effects = DragDropEffects.Copy;
+            }
+            else
+            {
+                e.Effects = DragDropEffects.None;
+            }
+            e.Handled = true;
+        }
+
+        private void Root_DragOver(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effects = DragDropEffects.Copy;
+            }
+            else
+            {
+                e.Effects = DragDropEffects.None;
+            }
+            e.Handled = true;
+        }
+
+        private void Root_Drop(object sender, DragEventArgs e)
+        {
+            try
+            {
+                if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                {
+                    string[] files = (string[])e.Data.GetData(DataFormats.FileDrop);
+                    if (files != null && files.Length > 0)
+                    {
+                        AppLogger.Log("Root_Drop: dropped " + files.Length + " item(s) in " + _currentMode + " view");
+                        if (!string.Equals(_currentMode, "upload", StringComparison.OrdinalIgnoreCase))
+                        {
+                            SwitchMode("upload");
+                        }
+                        AddPathsToUploadQueue(files.ToList());
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogException("Root_Drop", ex);
+            }
+            e.Handled = true;
+        }
+
+        private void UpdateTaskbarProgress(bool active, int percent)
+        {
+            if (TaskbarItemInfo == null) return;
+            try
+            {
+                if (!active || percent <= 0)
+                {
+                    TaskbarItemInfo.ProgressState = System.Windows.Shell.TaskbarItemProgressState.None;
+                    TaskbarItemInfo.ProgressValue = 0.0;
+                }
+                else
+                {
+                    TaskbarItemInfo.ProgressState = System.Windows.Shell.TaskbarItemProgressState.Normal;
+                    TaskbarItemInfo.ProgressValue = Math.Max(0.0, Math.Min(1.0, percent / 100.0));
+                }
+            }
+            catch { }
+        }
+
+        private static void OpenInExplorer(string targetPath, string fallbackDir = null)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(targetPath) && File.Exists(targetPath))
+                {
+                    Process.Start("explorer.exe", "/select,\"" + targetPath + "\"");
+                }
+                else if (!string.IsNullOrEmpty(targetPath) && Directory.Exists(targetPath))
+                {
+                    Process.Start("explorer.exe", "\"" + targetPath + "\"");
+                }
+                else if (!string.IsNullOrEmpty(fallbackDir) && Directory.Exists(fallbackDir))
+                {
+                    Process.Start("explorer.exe", "\"" + fallbackDir + "\"");
+                }
+            }
+            catch { }
         }
 
         private void UpdateUploadPreview(string path, bool isDir)
@@ -5647,7 +5836,11 @@ namespace iMShare
 
                 long zippedBytes = new FileInfo(zipPath).Length;
                 string zippedName = Path.GetFileName(zipPath);
-                string zippedSizeText = "(" + SettingsService.FormatFileSize(zippedBytes) + ")";
+                int savedPct = totalBytes > 0 ? (int)Math.Round(((totalBytes - zippedBytes) * 100.0) / totalBytes) : 0;
+                string savingsBadge = savedPct >= 1
+                    ? string.Format("{0} -> {1} (-{2}%)", SettingsService.FormatFileSize(totalBytes), SettingsService.FormatFileSize(zippedBytes), savedPct)
+                    : SettingsService.FormatFileSize(zippedBytes);
+                string zippedSizeText = "(" + savingsBadge + ")";
                 bool notifyPeer = _compressRequestedMidUpload;
                 _compressRequestedMidUpload = false;
                 var trComp = _activeUploadTrace;
@@ -5667,8 +5860,9 @@ namespace iMShare
                         _activeUploadPaths.Add(zipPath);
                         if (_lblUploadFileName != null) _lblUploadFileName.Text = zippedName;
                         if (_lblUploadFileSize != null) _lblUploadFileSize.Text = zippedSizeText;
+                        if (_lblUploadSpeed != null) _lblUploadSpeed.Text = savingsBadge;
                         SetUploadProgress(100);
-                        SetUploadStatus("Compressed (" + SettingsService.FormatFileSize(zippedBytes) + ") — uploading...", Color.FromRgb(74, 222, 128));
+                        SetUploadStatus("Compressed (" + savingsBadge + ") — uploading...", Color.FromRgb(74, 222, 128));
 
                         if (notifyPeer && _uploadSignalService != null)
                         {
@@ -5904,10 +6098,11 @@ namespace iMShare
             }
         }
 
-        private static string BuildCrocArguments(RelayStrategy strategy, bool isSender, string code, List<string> paths, string targetDownloadDir, bool stripModernFlags, bool disableCrocCompression)
+        private static string BuildCrocArguments(RelayStrategy strategy, bool isSender, string code, List<string> paths, string targetDownloadDir, bool stripModernFlags, bool disableCrocCompression, bool renameIfExists = false)
         {
             var sb = new StringBuilder();
-            sb.Append("--yes --ignore-stdin --overwrite ");
+            string conflictFlag = (!isSender && renameIfExists && !stripModernFlags) ? "--rename " : "--overwrite ";
+            sb.Append("--yes --ignore-stdin " + conflictFlag);
             if (!stripModernFlags)
             {
                 sb.Append("--no-update-check ");
@@ -6236,7 +6431,7 @@ namespace iMShare
                                 ? strategy.CrocBinaryOverride
                                 : crocBin;
 
-                            string argsStr = BuildCrocArguments(strategy, true, code, paths, null, stripModern, disableCrocCompression);
+                            string argsStr = BuildCrocArguments(strategy, true, code, paths, null, stripModern, disableCrocCompression, false);
                             var psi = new ProcessStartInfo
                             {
                                 FileName = exeToRun,
@@ -6443,6 +6638,20 @@ namespace iMShare
                     }
                 }
 
+                if (_uploadSignalService != null)
+                {
+                    _uploadSignalService.SendSignalAsync(new TransferSignalMessage
+                    {
+                        type = "bye",
+                        role = "sender"
+                    });
+                }
+
+                double upSec = Math.Max(0.1, trace.ElapsedMs / 1000.0);
+                string upElapsedLabel = upSec >= 60.0
+                    ? string.Format("{0:F0}m {1:F0}s", Math.Floor(upSec / 60.0), upSec % 60.0)
+                    : string.Format("{0:F1}s", upSec);
+
                 trace.Finish(transferSuccess ? "success" : (_isUploadCancelled ? "cancelled" : "failed"), 0);
                 trace.UploadAsync(_settingsService.Settings.auto_upload_diagnostics);
 
@@ -6465,12 +6674,13 @@ namespace iMShare
                             _activeUploadPaths.Clear();
                             _originalActiveUploadPaths.Clear();
                             _dotTimer.Stop();
+                            UpdateTaskbarProgress(false, 0);
 
                             if (transferSuccess)
                             {
                                 SetUploadProgress(100);
                                 SetUploadStatus("Complete!", Color.FromRgb(74, 222, 128));
-                                TriggerSuccessAnimation(_uploadSuccessCard, _uploadSuccessScale, "Upload Complete! (" + succName + ")", _lblUploadSuccessText);
+                                TriggerSuccessAnimation(_uploadSuccessCard, _uploadSuccessScale, "Upload Complete! (" + succName + " • " + upElapsedLabel + ")", _lblUploadSuccessText);
 
                                 foreach (var p in paths)
                                 {
@@ -6711,6 +6921,7 @@ namespace iMShare
 
             _uploadPercent = Math.Max(0, Math.Min(100, percent));
             UpdateUploadFillWidth();
+            UpdateTaskbarProgress((_isUploadWorking || _isCompressingUpload || _uploadTransferActive) && _uploadPercent > 0 && _uploadPercent < 100, _uploadPercent);
             if (_lblUploadPercent != null)
             {
                 _lblUploadPercent.Text = _uploadPercent > 0 ? (_uploadPercent + "%") : "";
@@ -6750,11 +6961,17 @@ namespace iMShare
                 _activeUploadPaths.Clear();
                 _originalActiveUploadPaths.Clear();
 
+                if (_uploadSignalService != null)
+                {
+                    _uploadSignalService.SendSignalAsync(new TransferSignalMessage { type = "bye", role = "sender" });
+                }
+
                 _txtUploadPath.Clear();
                 _lblUploadFileName.Text = "No File Selected";
                 _lblUploadFileSize.Text = "";
                 UpdateUploadPreview(null, false);
                 SetUploadProgress(0);
+                UpdateTaskbarProgress(false, 0);
                 _lblUploadSpeed.Text = "";
                 _lblUploadETA.Text = "";
                 _isUploadWorking = false;
@@ -6807,8 +7024,8 @@ namespace iMShare
             var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(200));
             card.BeginAnimation(UIElement.OpacityProperty, fadeIn);
 
-            // Auto-fade timer after 3.5 seconds
-            var fadeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3500) };
+            // Auto-fade timer after 4.8 seconds
+            var fadeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(4800) };
             fadeTimer.Tick += (s, e) =>
             {
                 fadeTimer.Stop();
@@ -6999,6 +7216,7 @@ namespace iMShare
                 string downloadedName = null;
                 string downloadedSize = null;
                 string peerOverrideBin = null;
+                string finalDownloadDir = null;
 
                 while (globalRetry < maxGlobalRetries && !_isDownloadCancelled && mySessionId == _downloadSessionId && !transferSuccess)
                 {
@@ -7038,18 +7256,20 @@ namespace iMShare
                     {
                         try { Directory.CreateDirectory(targetDownloadDir); } catch { }
                     }
+                    finalDownloadDir = targetDownloadDir ?? Directory.GetCurrentDirectory();
 
                     // 1. If sender provided an HTTPS Port-443 store token, receive directly via HTTPS!
                     if (!string.IsNullOrEmpty(_peerDownloadStoreToken))
                     {
                         string tokenToUse = _peerDownloadStoreToken;
+                        bool useRenameConflict = string.Equals(_settingsService.Settings.download_conflict_policy, "rename", StringComparison.OrdinalIgnoreCase);
                         SetDownloadStatus("Downloading via HTTPS relay...", Color.FromRgb(0, 180, 216));
                         AppendDownloadLog("\nReceiving via Encrypted HTTPS Relay (Port 443)...\n");
 
                         var storePsi = new ProcessStartInfo
                         {
                             FileName = crocBin,
-                            Arguments = "--yes --ignore-stdin --overwrite " +
+                            Arguments = "--yes --ignore-stdin " + (useRenameConflict ? "--rename " : "--overwrite ") +
                                 (!string.IsNullOrEmpty(targetDownloadDir) ? "--out \"" + targetDownloadDir + "\" " : "") +
                                 "\"" + tokenToUse + "\"",
                             RedirectStandardOutput = true,
@@ -7157,7 +7377,8 @@ namespace iMShare
                                 ? strategy.CrocBinaryOverride
                                 : crocBin;
 
-                            string argsStr = BuildCrocArguments(strategy, false, code, null, targetDownloadDir, stripModern, false);
+                            bool useRenameConflict = string.Equals(_settingsService.Settings.download_conflict_policy, "rename", StringComparison.OrdinalIgnoreCase);
+                            string argsStr = BuildCrocArguments(strategy, false, code, null, targetDownloadDir, stripModern, false, useRenameConflict);
                             var psi = new ProcessStartInfo
                             {
                                 FileName = exeToRun,
@@ -7432,6 +7653,12 @@ namespace iMShare
                     }
                 }
                 catch { }
+                double dlSec = Math.Max(0.1, trace.ElapsedMs / 1000.0);
+                string dlElapsedLabel = dlSec >= 60.0
+                    ? string.Format("{0:F0}m {1:F0}s", Math.Floor(dlSec / 60.0), dlSec % 60.0)
+                    : string.Format("{0:F1}s", dlSec);
+                string openTarget = !string.IsNullOrEmpty(downloadedPath) ? downloadedPath : finalDownloadDir;
+
                 trace.Finish(transferSuccess ? "success" : (_isDownloadCancelled ? "cancelled" : "failed"), rxBytes);
                 trace.UploadAsync(_settingsService.Settings.auto_upload_diagnostics);
 
@@ -7449,6 +7676,7 @@ namespace iMShare
                             _downloadTransferActive = false;
                             _activeDownloadCode = null;
                             _dotTimer.Stop();
+                            UpdateTaskbarProgress(false, 0);
 
                             if (_btnStartDownload != null)
                             {
@@ -7463,9 +7691,14 @@ namespace iMShare
 
                             if (transferSuccess)
                             {
+                                _lastDownloadedTargetPath = openTarget;
+                                if (_downloadSuccessCard != null) _downloadSuccessCard.Cursor = !string.IsNullOrEmpty(openTarget) ? Cursors.Hand : Cursors.Arrow;
                                 SetDownloadProgress(100);
                                 SetDownloadStatus("Complete!", Color.FromRgb(74, 222, 128));
-                                TriggerSuccessAnimation(_downloadSuccessCard, _downloadSuccessScale, "Download Complete! (" + (downloadedName ?? "File") + ")", _lblDownloadSuccessText);
+                                string dlBanner = !string.IsNullOrEmpty(openTarget)
+                                    ? ("Download Complete! (" + (downloadedName ?? "File") + " • " + dlElapsedLabel + ") • Open Folder")
+                                    : ("Download Complete! (" + (downloadedName ?? "File") + " • " + dlElapsedLabel + ")");
+                                TriggerSuccessAnimation(_downloadSuccessCard, _downloadSuccessScale, dlBanner, _lblDownloadSuccessText);
 
                                 var item = new DownloadHistoryItem
                                 {
@@ -7786,6 +8019,7 @@ namespace iMShare
 
             _downloadPercent = Math.Max(0, Math.Min(100, percent));
             UpdateDownloadFillWidth();
+            UpdateTaskbarProgress(_isDownloadWorking && _downloadPercent > 0 && _downloadPercent < 100, _downloadPercent);
         }
 
         private void LoadDownloadHistoryUI()
@@ -7823,34 +8057,43 @@ namespace iMShare
 
             foreach (var item in sorted)
             {
-                string displayTitle = item.filename ?? "File";
+                DownloadHistoryItem capturedItem = item;
+                string displayTitle = capturedItem.filename ?? "File";
                 if (displayTitle.Equals("Receiving folder...", StringComparison.OrdinalIgnoreCase) || displayTitle.Equals("Received folder", StringComparison.OrdinalIgnoreCase))
                 {
                     displayTitle = "Multiple files";
                 }
 
                 bool isMulti = displayTitle.EndsWith(" files", StringComparison.OrdinalIgnoreCase) || displayTitle.EndsWith(" items", StringComparison.OrdinalIgnoreCase) || displayTitle.Equals("Multiple files", StringComparison.OrdinalIgnoreCase);
-                bool isDir = !string.IsNullOrEmpty(item.full_file_path) ? Directory.Exists(item.full_file_path) : (isMulti || (displayTitle != null && !displayTitle.Contains(".")));
-                bool isFile = !string.IsNullOrEmpty(item.full_file_path) && File.Exists(item.full_file_path);
+                bool isDir = !string.IsNullOrEmpty(capturedItem.full_file_path) ? Directory.Exists(capturedItem.full_file_path) : (isMulti || (displayTitle != null && !displayTitle.Contains(".")));
+                bool isFile = !string.IsNullOrEmpty(capturedItem.full_file_path) && File.Exists(capturedItem.full_file_path);
                 bool exists = isDir || isFile || Directory.Exists(defaultDownloadDir);
+
+                SolidColorBrush cardBg = new SolidColorBrush(Color.FromArgb(195, 24, 27, 36));
+                SolidColorBrush cardBgHover = new SolidColorBrush(Color.FromArgb(225, 32, 37, 50));
+                SolidColorBrush cardBorder = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255));
+                SolidColorBrush cardBorderHover = new SolidColorBrush(Color.FromArgb(75, 0, 210, 245));
 
                 Border card = new Border
                 {
-                    Height = 54,
-                    MinWidth = 150,
-                    MaxWidth = 220,
-                    CornerRadius = new CornerRadius(10),
-                    Background = new SolidColorBrush(Color.FromArgb(240, 13, 18, 28)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(120, 55, 75, 110)),
+                    Height = 52,
+                    MinWidth = 165,
+                    MaxWidth = 245,
+                    CornerRadius = new CornerRadius(8),
+                    Background = cardBg,
+                    BorderBrush = cardBorder,
                     BorderThickness = new Thickness(1),
-                    Padding = new Thickness(8, 4, 10, 4),
+                    Padding = new Thickness(8, 4, 6, 4),
                     Margin = new Thickness(0, 0, 8, 0),
                     Cursor = exists ? Cursors.Hand : Cursors.Arrow
                 };
+                card.MouseEnter += (s, ev) => { card.Background = cardBgHover; card.BorderBrush = cardBorderHover; };
+                card.MouseLeave += (s, ev) => { card.Background = cardBg; card.BorderBrush = cardBorder; };
 
                 Grid g = new Grid();
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
                 g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 Border iconHolder = new Border
                 {
@@ -7858,13 +8101,13 @@ namespace iMShare
                     Height = 28,
                     CornerRadius = new CornerRadius(6),
                     Background = new SolidColorBrush(Color.FromArgb(220, 20, 28, 44)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(90, 255, 255, 255)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
                     BorderThickness = new Thickness(1),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
                 };
 
-                string pathForIcon = (!string.IsNullOrEmpty(item.full_file_path) && (isFile || isDir)) ? item.full_file_path : displayTitle;
+                string pathForIcon = (!string.IsNullOrEmpty(capturedItem.full_file_path) && (isFile || isDir)) ? capturedItem.full_file_path : displayTitle;
                 ImageSource iconSrc = isMulti ? null : IconHelper.GetFileIcon(pathForIcon, isDir);
 
                 if (iconSrc != null)
@@ -7894,21 +8137,21 @@ namespace iMShare
                 StackPanel spText = new StackPanel
                 {
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(8, 0, 0, 0)
+                    Margin = new Thickness(7, 0, 4, 0)
                 };
 
                 TextBlock tbName = new TextBlock
                 {
                     Text = displayTitle,
                     Foreground = exists ? Brushes.White : new SolidColorBrush(Color.FromArgb(160, 165, 175, 190)),
-                    FontWeight = FontWeights.Bold,
+                    FontWeight = FontWeights.SemiBold,
                     FontSize = 11,
                     TextTrimming = TextTrimming.CharacterEllipsis
                 };
 
                 TextBlock tbSub = new TextBlock
                 {
-                    Text = !string.IsNullOrEmpty(item.filesize) ? item.filesize : "Completed",
+                    Text = !string.IsNullOrEmpty(capturedItem.filesize) ? capturedItem.filesize : "Completed",
                     Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153)),
                     FontWeight = FontWeights.SemiBold,
                     FontSize = 10
@@ -7922,34 +8165,63 @@ namespace iMShare
                 g.Children.Add(spText);
                 Grid.SetColumn(spText, 1);
 
-                card.Child = g;
-
                 if (exists)
                 {
+                    Button btnOpenDir = new Button
+                    {
+                        Content = "📂",
+                        Width = 24,
+                        Height = 24,
+                        FontSize = 11,
+                        ToolTip = "Open Containing Folder",
+                        Cursor = Cursors.Hand,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(55, 0, 210, 245), Color.FromArgb(85, 0, 210, 245), Colors.White, 6)
+                    };
+                    btnOpenDir.Click += (s, ev) =>
+                    {
+                        OpenInExplorer(capturedItem.full_file_path, defaultDownloadDir);
+                        ev.Handled = true;
+                    };
+                    g.Children.Add(btnOpenDir);
+                    Grid.SetColumn(btnOpenDir, 2);
+
                     card.MouseLeftButtonDown += (s, e) =>
                     {
                         if (e.ClickCount == 2)
                         {
-                            try
-                            {
-                                if (!string.IsNullOrEmpty(item.full_file_path) && File.Exists(item.full_file_path))
-                                {
-                                    Process.Start("explorer.exe", "/select,\"" + item.full_file_path + "\"");
-                                }
-                                else if (!string.IsNullOrEmpty(item.full_file_path) && Directory.Exists(item.full_file_path))
-                                {
-                                    Process.Start("explorer.exe", "\"" + item.full_file_path + "\"");
-                                }
-                                else if (Directory.Exists(defaultDownloadDir))
-                                {
-                                    Process.Start("explorer.exe", "\"" + defaultDownloadDir + "\"");
-                                }
-                            }
-                            catch { }
+                            OpenInExplorer(capturedItem.full_file_path, defaultDownloadDir);
                         }
                     };
                 }
 
+                ContextMenu histCm = new ContextMenu();
+                if (!string.IsNullOrEmpty(capturedItem.full_file_path) && (isFile || isDir))
+                {
+                    MenuItem miOpenFile = new MenuItem { Header = "Open File" };
+                    miOpenFile.Click += (s, ev) =>
+                    {
+                        try { Process.Start(new ProcessStartInfo(capturedItem.full_file_path) { UseShellExecute = true }); } catch { }
+                    };
+                    histCm.Items.Add(miOpenFile);
+                }
+                if (exists)
+                {
+                    MenuItem miOpenFolder = new MenuItem { Header = "Open Containing Folder" };
+                    miOpenFolder.Click += (s, ev) => OpenInExplorer(capturedItem.full_file_path, defaultDownloadDir);
+                    histCm.Items.Add(miOpenFolder);
+                }
+                MenuItem miRemoveHist = new MenuItem { Header = "Remove from History" };
+                miRemoveHist.Click += (s, ev) =>
+                {
+                    _settingsService.Settings.download_history.Remove(capturedItem);
+                    _settingsService.SaveSettings();
+                    LoadDownloadHistoryUI();
+                };
+                histCm.Items.Add(miRemoveHist);
+                card.ContextMenu = histCm;
+
+                card.Child = g;
                 _spDownloadHistory.Children.Add(card);
             }
         }
@@ -7978,6 +8250,93 @@ namespace iMShare
             }
 
             UpdateOrbitLayout();
+            RefreshFriendOnlineStatesAsync();
+        }
+
+        private void RefreshFriendOnlineStatesAsync()
+        {
+            var friends = _settingsService.Settings.friends;
+            if (friends == null || friends.Count == 0) return;
+            long nowMs = AppLogger.GetMonotonicMs();
+            if (nowMs - _lastFriendPollTick < 7500) return;
+            if (Interlocked.CompareExchange(ref _friendPollInFlight, 1, 0) != 0) return;
+            _lastFriendPollTick = nowMs;
+
+            var targets = new List<KeyValuePair<string, string>>();
+            foreach (var f in friends)
+            {
+                if (!string.IsNullOrEmpty(f.download_code))
+                {
+                    targets.Add(new KeyValuePair<string, string>(f.name ?? "Friend", f.download_code));
+                }
+            }
+            if (targets.Count == 0)
+            {
+                Interlocked.Exchange(ref _friendPollInFlight, 0);
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var activeCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    int limit = Math.Min(targets.Count, 12);
+                    using (var cde = new CountdownEvent(limit))
+                    {
+                        for (int i = 0; i < limit; i++)
+                        {
+                            string code = targets[i].Value;
+                            ThreadPool.QueueUserWorkItem(delegate
+                            {
+                                try
+                                {
+                                    if (TransferSignalService.IsSenderRecentlyActive(code))
+                                    {
+                                        lock (activeCodes) { activeCodes.Add(code); }
+                                    }
+                                }
+                                catch { }
+                                finally
+                                {
+                                    try { cde.Signal(); } catch { }
+                                }
+                            });
+                        }
+                        cde.Wait(3000);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _friendPollInFlight, 0);
+                }
+
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        _onlineFriendCodes.Clear();
+                        foreach (string c in activeCodes) _onlineFriendCodes.Add(c);
+
+                        foreach (var kv in _friendStatusDots)
+                        {
+                            bool isSending = activeCodes.Contains(kv.Key);
+                            if (kv.Value != null)
+                            {
+                                kv.Value.Fill = new SolidColorBrush(isSending ? Color.FromRgb(74, 222, 128) : Color.FromRgb(100, 116, 139));
+                            }
+                            StackPanel nodeSp;
+                            if (_friendNodes.TryGetValue(kv.Key, out nodeSp) && nodeSp != null)
+                            {
+                                string fname = nodeSp.Tag as string ?? "Friend";
+                                nodeSp.ToolTip = fname + (isSending ? " • Sending now! Click to download" : " • Click to download");
+                            }
+                        }
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void UpdateOrbitLayout()
@@ -7990,6 +8349,8 @@ namespace iMShare
 
             if (_orbitCanvas == null) return;
             _orbitCanvas.Children.Clear();
+            _friendStatusDots.Clear();
+            _friendNodes.Clear();
 
             double w = _orbitCanvas.ActualWidth;
             double h = _orbitCanvas.ActualHeight;
@@ -8148,13 +8509,14 @@ namespace iMShare
                 innerGrid.Children.Add(tbInitial);
             }
 
-            // Glowing status indicator dot
+            // Glowing status indicator dot (emerald when sender is active, slate gray when idle)
+            bool isSendingNow = !string.IsNullOrEmpty(friend.download_code) && _onlineFriendCodes.Contains(friend.download_code);
             double dotSize = Math.Max(7.0, circleDiameter * 0.16);
             Ellipse statusDot = new Ellipse
             {
                 Width = dotSize,
                 Height = dotSize,
-                Fill = new SolidColorBrush(Color.FromRgb(74, 222, 128)),
+                Fill = new SolidColorBrush(isSendingNow ? Color.FromRgb(74, 222, 128) : Color.FromRgb(100, 116, 139)),
                 Stroke = new SolidColorBrush(Color.FromArgb(255, 7, 9, 14)),
                 StrokeThickness = 1.5,
                 HorizontalAlignment = HorizontalAlignment.Right,
@@ -8162,6 +8524,14 @@ namespace iMShare
                 Margin = new Thickness(0, 0, 2, 2)
             };
             innerGrid.Children.Add(statusDot);
+
+            sp.Tag = friend.name ?? "Friend";
+            sp.ToolTip = (friend.name ?? "Friend") + (isSendingNow ? " • Sending now! Click to download" : " • Click to download");
+            if (!string.IsNullOrEmpty(friend.download_code))
+            {
+                _friendStatusDots[friend.download_code] = statusDot;
+                _friendNodes[friend.download_code] = sp;
+            }
 
             circleBorder.Child = innerGrid;
 
@@ -8245,6 +8615,19 @@ namespace iMShare
             };
 
             ContextMenu cm = new ContextMenu();
+            MenuItem miCopyCode = new MenuItem { Header = "Copy Code" };
+            miCopyCode.Click += (s, ev) =>
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(friend.download_code))
+                    {
+                        Clipboard.SetText(friend.download_code);
+                        SetDownloadStatus("Copied!", Color.FromRgb(74, 222, 128), friend.name + "'s code copied", "✓", false);
+                    }
+                }
+                catch { }
+            };
             MenuItem miEdit = new MenuItem { Header = "Edit " + friend.name };
             miEdit.Click += (s, ev) => OpenFriendModal(friend);
             MenuItem miDelete = new MenuItem { Header = "Delete " + friend.name };
@@ -8254,6 +8637,7 @@ namespace iMShare
                 _settingsService.SaveSettings();
                 LoadFriendsUI();
             };
+            cm.Items.Add(miCopyCode);
             cm.Items.Add(miEdit);
             cm.Items.Add(miDelete);
             sp.ContextMenu = cm;
@@ -8428,6 +8812,7 @@ namespace iMShare
 
                 if (_txtDownloadCode != null) _txtDownloadCode.Clear();
                 SetDownloadProgress(0);
+                UpdateTaskbarProgress(false, 0);
                 if (_lblDownloadSpeed != null) _lblDownloadSpeed.Text = "";
                 if (_lblDownloadETA != null) _lblDownloadETA.Text = "";
                 if (_lblDownloadPercent != null) _lblDownloadPercent.Text = "";
@@ -8887,6 +9272,9 @@ namespace iMShare
         private TextBlock _lblAppUpdateStatus;
         private Button _btnUpdateApp;
         private CheckBox _chkAutoTelemetry;
+        private CheckBox _chkRenameConflict;
+        private TextBlock _lblRelayHealth;
+        private Button _btnReprobeRelays;
 
         private StackPanel _spTransfersView;
 
@@ -8904,8 +9292,8 @@ namespace iMShare
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
-            Width = 500;
-            Height = isUpload ? 555 : 540;
+            Width = 510;
+            Height = isUpload ? 595 : 620;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
             SnapsToDevicePixels = true;
@@ -9070,6 +9458,15 @@ namespace iMShare
 
                 spDir.Children.Add(_chkCustomDir);
                 spDir.Children.Add(gDir);
+                _chkRenameConflict = new CheckBox
+                {
+                    Content = "Auto-rename existing files instead of overwriting",
+                    IsChecked = string.Equals(_settingsService.Settings.download_conflict_policy, "rename", StringComparison.OrdinalIgnoreCase),
+                    Foreground = new SolidColorBrush(Color.FromRgb(215, 225, 240)),
+                    FontSize = 11,
+                    Margin = new Thickness(0, 8, 0, 0)
+                };
+                spDir.Children.Add(_chkRenameConflict);
                 dirCard.Child = spDir;
                 _spTransfersView.Children.Add(dirCard);
             }
@@ -9109,6 +9506,65 @@ namespace iMShare
             spRelay.Children.Add(lblRelay);
             spRelay.Children.Add(gRelay1);
             spRelay.Children.Add(gRelay2);
+
+            Grid gRelayHealth = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+            gRelayHealth.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gRelayHealth.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(86) });
+
+            StackPanel spHealth = new StackPanel();
+            TextBlock lblHealthTitle = new TextBlock
+            {
+                Text = "Public Relay Health",
+                Foreground = new SolidColorBrush(Color.FromArgb(200, 195, 210, 230)),
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 10.5,
+                Margin = new Thickness(0, 0, 0, 2)
+            };
+            _lblRelayHealth = new TextBlock
+            {
+                Text = CrocProcessManager.GetFormattedRelayHealth(),
+                Foreground = new SolidColorBrush(Color.FromRgb(148, 220, 190)),
+                FontFamily = new FontFamily("Consolas, Courier New"),
+                FontSize = 10,
+                TextWrapping = TextWrapping.Wrap
+            };
+            spHealth.Children.Add(lblHealthTitle);
+            spHealth.Children.Add(_lblRelayHealth);
+
+            _btnReprobeRelays = new Button
+            {
+                Content = "Re-probe",
+                Height = 26,
+                FontSize = 10.5,
+                VerticalAlignment = VerticalAlignment.Top,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, primaryColor.R, primaryColor.G, primaryColor.B), hoverColor, pressColor, primaryColor, 13)
+            };
+            _btnReprobeRelays.Click += (s, e) =>
+            {
+                _btnReprobeRelays.IsEnabled = false;
+                _lblRelayHealth.Text = "Probing public relays...";
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { CrocProcessManager.ReprobeRelaysNow(); } catch { }
+                    try
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            _btnReprobeRelays.IsEnabled = true;
+                            _lblRelayHealth.Text = CrocProcessManager.GetFormattedRelayHealth();
+                        }));
+                    }
+                    catch { }
+                });
+            };
+            UIStyles.AttachHoverGlow(_btnReprobeRelays, primaryColor, 4, 12, 0.3, 0.8);
+
+            gRelayHealth.Children.Add(spHealth);
+            Grid.SetColumn(spHealth, 0);
+            gRelayHealth.Children.Add(_btnReprobeRelays);
+            Grid.SetColumn(_btnReprobeRelays, 1);
+            spRelay.Children.Add(gRelayHealth);
+
             relayCard.Child = spRelay;
             _spTransfersView.Children.Add(relayCard);
 
@@ -9297,7 +9753,15 @@ namespace iMShare
             debugCard.Child = gDebug;
             _spTransfersView.Children.Add(debugCard);
 
-            sp.Children.Add(_spTransfersView);
+            ScrollViewer svSettings = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                MaxHeight = 460,
+                Margin = new Thickness(0, 0, 0, 8),
+                Content = _spTransfersView
+            };
+            sp.Children.Add(svSettings);
 
             // Bottom Buttons
             StackPanel spBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
@@ -9340,6 +9804,11 @@ namespace iMShare
                     _settingsService.Settings.custom_download_dir = string.IsNullOrEmpty(_txtDir.Text.Trim()) ? null : _txtDir.Text.Trim();
                 }
 
+                if (!isUpload && _chkRenameConflict != null)
+                {
+                    _settingsService.Settings.download_conflict_policy = (_chkRenameConflict.IsChecked == true) ? "rename" : "overwrite";
+                }
+
                 _settingsService.Settings.custom_relay_server = string.IsNullOrEmpty(_txtRelayHost.Text.Trim()) ? null : _txtRelayHost.Text.Trim();
                 _settingsService.Settings.custom_relay_password = string.IsNullOrEmpty(_txtRelayPass.Text.Trim()) ? null : _txtRelayPass.Text.Trim();
 
@@ -9348,7 +9817,7 @@ namespace iMShare
                     _settingsService.Settings.auto_upload_diagnostics = _chkAutoTelemetry.IsChecked == true;
                 }
 
-                AppLogger.Log("SettingsDialog: Saved settings (UploadCode: " + _settingsService.Settings.code + ", CustomDir: " + _settingsService.Settings.custom_download_dir + ", Relay: " + _settingsService.Settings.custom_relay_server + ")");
+                AppLogger.Log("SettingsDialog: Saved settings (UploadCode: " + _settingsService.Settings.code + ", CustomDir: " + _settingsService.Settings.custom_download_dir + ", Conflict: " + _settingsService.Settings.download_conflict_policy + ", Relay: " + _settingsService.Settings.custom_relay_server + ")");
                 DialogResult = true;
                 Close();
             };

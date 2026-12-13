@@ -37,12 +37,13 @@
 | In-App Self-Updater & Auto-Relaunch (Beta) | Done | `AppUpdaterService` checks `iMAboud/iMShare-Beta` releases on launch and in `SettingsDialog`, shows title-bar build badge + emerald update pill, validates PE `MZ` executable, performs atomic NTFS swap, and auto-relaunches |
 | Speed, Port, Relay RTT & Live Compression | Done | Added monotonic 5MB log rotation, atomic settings writes, RTT-sorted 3m-cached DoH relay probing, `--no-compress`/`--transfers 8`/conditional `--zip`, optional `Compress: ON/OFF` toggle (before or mid-upload with progress, auto-upload, and peer retry prompt), quick Code copy, `Ctrl+V` file paste, status pill RTT tooltip |
 | Fast Peer Handshake, Fluent Win11 Polish & Automated D1 Session Telemetry | Done | Fixed `_receiverNudgeRestart` dead-strategy loop bug, added `?since=60s` WebSocket replay + 1.6s pre-spawn wait + startup relay RTT pre-warm + 2s heartbeats, refined Windows 11 Fluent window/card/caption surfaces, removed Screen Share/Remote Control/Chat to focus cleanly on single-column file sharing (`720x620`), and added automated paired `sender`/`receiver` session telemetry to Cloudflare D1 (`imshare-telemetry`) |
+| File-Sharing QoL Pack | Done | Added drop-anywhere auto-switch (`_rootBorder.AllowDrop`), Windows taskbar progress (`TaskbarItemInfo`), compression before/after savings delta, elapsed transfer duration + clickable `Open Folder` banner, Fluent Recent Transfers cards with single-click Open Folder & context menu, live friend orbit sending indicator (`ntfy` signal poll) & `Copy Code`, download conflict policy (`--overwrite` vs `--rename`), and `SettingsDialog` Public Relay Health + `Re-probe` |
 
 ---
 
 ## Architecture Summary
 
-Single file: `iMShare.cs` (~9760 lines)
+Single file: `iMShare.cs` (~10230 lines)
 - No XAML — all programmatic WPF UI
 - Window Dimensions: `720x620` (Min: `640x540`)
 - No external frameworks — pure .NET Framework 4.8 / WPF / C# 5 compiler compatible
@@ -68,6 +69,6 @@ Single file: `iMShare.cs` (~9760 lines)
 | `TransferSignalService` & `SessionTelemetry` | 2350–2900 |
 | UI styles | 2642–3227 |
 | `MainWindow` constructor, Title Bar Status Badge & Maximize/Restore | 3229 |
-| `SettingsDialog`, `DebugLogDialog`, `SecretCodeDialog`, `FriendDialog` | 8659–9757 |
+| `SettingsDialog`, `DebugLogDialog`, `SecretCodeDialog`, `FriendDialog` | 9270–10227 |
 
 

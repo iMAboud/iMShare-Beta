@@ -102,7 +102,7 @@ dev/
 
 ### `CrocProcessManager`
 - `KillAllCrocProcesses()` — kills all active `croc.exe` instances cleanly
-- `DiscoverPublicRelays()` / `ProbeReachableRelays()` — Cloudflare DoH `relays.getcroc.com` lookup + RTT-sorted 3m-cached parallel TCP 9009 probing (`GetRelayRttMs`)
+- `DiscoverPublicRelays()` / `ProbeReachableRelays()` / `ReprobeRelaysNow()` / `GetFormattedRelayHealth()` — Cloudflare DoH `relays.getcroc.com` lookup + RTT-sorted 3m-cached parallel TCP 9009 probing (`GetRelayRttMs`)
 - `ApplyProxyEnvironment()` — clears `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`SOCKS5_PROXY` by default, keeping proxy fallback strategy
 - `BuildTransferStrategies()` — builds prioritized strategies (peer relay, optimal, `--internal-dns`/`--no-local`/`--no-multi`, proxy-preserved, and HTTPS port-443 `--store`)
 - `AppendDebugLog(text)` — routes logs to `AppLogger.Log` and triggers `DebugLogAppended` event
@@ -114,7 +114,7 @@ dev/
 
 ### `TransferSignalService` & `SessionTelemetry`
 - Dedicated silent signaling channel on `wss://ntfy.sh/imshare_sig_{room}/ws?since=60s` / `https://ntfy.sh/imshare_sig_{room}`
-- Exchanges `hello`, `relay_update`, `need_https`, `store_token`, `compressing_reupload`, and `reupload_compressed` payloads (with 2s waiting heartbeats & 1.6s receiver pre-spawn relay lock)
+- Exchanges `hello`, `bye`, `relay_update`, `need_https`, `store_token`, `compressing_reupload`, and `reupload_compressed` payloads (with 2s waiting heartbeats, 1.6s receiver pre-spawn relay lock, and `IsSenderRecentlyActive` poll)
 - `SessionTelemetry` / `TransferSessionTrace`: uploads anonymized paired `sender`/`receiver` phase timings (`room_hash` SHA-256 prefix, UTC timestamps, milestone events, filtered `raw_log`) to Cloudflare D1 via Worker `imshare-telemetry.a-boby14.workers.dev/ingest`
 
 ---
@@ -139,16 +139,16 @@ dev/
 ## UI System (Programmatic WPF)
 
 ### `MainWindow`
-- Dimensions: `720x620` (Min: `640x540`), Borderless Windows 11 Fluent surface (`#111318`, `Segoe UI Variable Text`)
+- Dimensions: `720x620` (Min: `640x540`), Borderless Windows 11 Fluent surface (`#111318`, `Segoe UI Variable Text`), `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload
 - **Title Bar & Window Controls**:
   - Status Badge Pill: status dot (`_statusDot`), status text (`_lblTitleStatus`), live relay/RTT tooltip, and animated signal bars (`_lblStatusSignal`)
   - Mode switch button (`⇄ Upload` / `⇄ Download`), Settings button, Fluent Minimize / Maximize / Red Close caption buttons
   - Double-click title bar to toggle maximize/restore, drag-restore repositioning, and taskbar-aware work area constraints (`WM_GETMINMAXINFO`)
 - **Download View (Orbital Wheel & Progress Divider Composition)**:
   - Central Hub: Title prompt, subtitle, 196px Fluent code input (`Enter code...` placeholder), `UIStyles.CreateDownloadIcon()` vector button, and animated `_downloadSuccessCard`
-  - Radial Orbit Ring: Dashed circular orbit (`_orbitCanvas`) placing friend satellite nodes and "+ Add Friend" node with dynamic sizing (42–64px) and instant 1-click `StartDownload()`
+  - Radial Orbit Ring: Dashed circular orbit (`_orbitCanvas`) placing friend satellite nodes (live sending status dot + `Copy Code`) and "+ Add Friend" node with dynamic sizing (42–64px) and instant 1-click `StartDownload()`
   - Glowing Progress Bar Divider: Live dynamic progress bar (`_pbDownloadTrack` / `_pbDownloadFill`) directly above recent transfers
-  - Floating Recent Transfers Bar with Inline Live Metrics (`_lblDownloadPercent`, `_lblDownloadSpeed`, `_lblDownloadETA`)
+  - Floating Recent Transfers Bar with Inline Live Metrics (`_lblDownloadPercent`, `_lblDownloadSpeed`, `_lblDownloadETA`) and Fluent cards with single-click Open Folder & context menu
 - **Upload View (Floating Queue Hub & Live Previews)**:
   - Top Action Bar: Toggleable `Compress: ON/OFF` zip pipeline (before or mid-upload with progress, auto-upload & peer retry prompt), quick `Copy Code` pill, `CreateClearIcon()` clear button, and `Ctrl+V` file/folder paste
   - Active Transfer Card: 28x28 rounded live thumbnail / shell icon preview, file name, size, animated progress track, and animated `_uploadSuccessCard`
@@ -161,7 +161,7 @@ dev/
 ## Dialogs & Modals
 
 - **`SecretCodeDialog`**: Fluent dark modal for initial transfer code configuration.
-- **`SettingsDialog`**: Single-view File Sharing settings (`Secret Code` / `Download Directory`, `Custom Relay`, `Core Engine Update`, `App Beta Update`, `Diagnostics & View Logs`, and `Auto-upload session diagnostics`).
+- **`SettingsDialog`**: Single-view File Sharing settings (`Secret Code` / `Download Directory`, existing file conflict policy `--overwrite` vs `--rename`, `Custom Relay`, live `Public Relay Health` RTT list + `Re-probe`, `Core Engine Update`, `App Beta Update`, `Diagnostics & View Logs`, and `Auto-upload session diagnostics`).
 - **`DebugLogDialog`**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons.
 - **`FriendDialog`**: Add / Edit contact modal with avatar preview picker and pill action buttons.
 
