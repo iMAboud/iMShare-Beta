@@ -51,6 +51,7 @@
 | Dynamic Window Mouse Tracking & Crisp 85L Presets | Done | Live window bounds query via `GetWindowRect` in `ConvertNormToScreenCoords`; raised default streaming presets to 80L-90L JPEG quality for sharp text readability |
 | Auto-Update, Cross-Version Matching & Universal Network Resilience | Done | True launch auto-update without early return, atomic exe swap while running, mid-transfer update & hot-restart, silent `TransferSignalService` (`imshare_sig_*`), cached peer/legacy version matching (`bin/versions/`), system proxy env clearing, DoH `relays.getcroc.com` discovery + parallel TCP 9009 probing, `--internal-dns`/`--no-local`/`--no-multi` fallbacks, and HTTPS port-443 `--store` fallback |
 | In-App Self-Updater & Auto-Relaunch (Beta) | Done | `AppUpdaterService` checks `iMAboud/iMShare-Beta` releases on launch and in `SettingsDialog`, shows title-bar build badge + emerald update pill, validates PE `MZ` executable, performs atomic NTFS swap, and auto-relaunches |
+| Speed, Port, Relay RTT, Multi-MQTT/WSS & Live Compression | Done | Added monotonic 5MB log rotation, atomic settings writes, RTT-sorted 3m-cached DoH relay probing, `--no-compress`/`--transfers 8`/conditional `--zip`, optional `Compress: ON/OFF` toggle (before or mid-upload with progress, auto-upload, and peer retry prompt), quick Code copy, `Ctrl+V` file paste, status pill RTT tooltip, `ViewerSession` keepalive + 512KB buffers, and multi-broker + WSS `FastMqttClient` failover |
 
 ---
 

@@ -114,10 +114,29 @@ namespace iMShare
             catch { }
         }
 
+        public static long GetMonotonicMs()
+        {
+            return (Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency;
+        }
+
         public static void LogSessionStart(string[] args)
         {
             try
             {
+                try
+                {
+                    lock (_fileLock)
+                    {
+                        if (File.Exists(_logFilePath) && new FileInfo(_logFilePath).Length > 5L * 1024L * 1024L)
+                        {
+                            string oldLog = _logFilePath + ".old";
+                            File.Copy(_logFilePath, oldLog, true);
+                            File.WriteAllText(_logFilePath, "", Encoding.UTF8);
+                        }
+                    }
+                }
+                catch { }
+
                 string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
                 string argStr = args != null && args.Length > 0 ? string.Join(" ", args) : "(none)";
                 string banner = string.Format(
@@ -621,6 +640,7 @@ namespace iMShare
         public bool stream_allow_gamepad { get; set; }
         public string stream_panic_shortcut { get; set; }
         public int stream_default_quality { get; set; }
+        public bool compress_before_upload { get; set; }
 
         public AppSettings()
         {
@@ -632,6 +652,7 @@ namespace iMShare
             stream_allow_gamepad = false;
             stream_panic_shortcut = "Ctrl+Shift+S";
             stream_default_quality = 1;
+            compress_before_upload = false;
         }
     }
 
@@ -677,6 +698,7 @@ namespace iMShare
     public class SettingsService
     {
         private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
+        private static readonly object _saveLock = new object();
         private readonly string _appDataDir;
         private readonly string _settingsFilePath;
         private readonly string _friendIconsDir;
@@ -744,15 +766,21 @@ namespace iMShare
 
         public void SaveSettings()
         {
-            try
+            lock (_saveLock)
             {
-                EnsureDirectories();
-                string json = Serializer.Serialize(Settings);
-                File.WriteAllText(_settingsFilePath, json);
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogException("SettingsService.SaveSettings", ex);
+                try
+                {
+                    EnsureDirectories();
+                    string json = Serializer.Serialize(Settings);
+                    string tmpPath = _settingsFilePath + ".tmp";
+                    File.WriteAllText(tmpPath, json, Encoding.UTF8);
+                    File.Copy(tmpPath, _settingsFilePath, true);
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.LogException("SettingsService.SaveSettings", ex);
+                }
             }
         }
 
@@ -875,10 +903,12 @@ namespace iMShare
                 NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
                 if (pid > 0)
                 {
-                    var proc = Process.GetProcessById((int)pid);
-                    if (proc != null && proc.MainModule != null && !string.IsNullOrEmpty(proc.MainModule.FileName))
+                    using (var proc = Process.GetProcessById((int)pid))
                     {
-                        return GetFileIcon(proc.MainModule.FileName, false);
+                        if (proc != null && proc.MainModule != null && !string.IsNullOrEmpty(proc.MainModule.FileName))
+                        {
+                            return GetFileIcon(proc.MainModule.FileName, false);
+                        }
                     }
                 }
             }
@@ -1736,6 +1766,9 @@ namespace iMShare
         private static readonly object _relayCacheLock = new object();
         private static List<string> _cachedPublicRelays = null;
         private static DateTime _relayCacheTime = DateTime.MinValue;
+        private static List<string> _probedRelayCache = null;
+        private static DateTime _probedRelayCacheTime = DateTime.MinValue;
+        private static readonly Dictionary<string, long> _lastRelayRtts = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly string[] RetryableErrorPatterns = new string[]
         {
@@ -1856,8 +1889,26 @@ namespace iMShare
             return !string.IsNullOrEmpty(host);
         }
 
+        public static long GetRelayRttMs(string hostPort)
+        {
+            if (string.IsNullOrEmpty(hostPort)) return -1;
+            lock (_relayCacheLock)
+            {
+                long rtt;
+                if (_lastRelayRtts.TryGetValue(hostPort.Trim(), out rtt)) return rtt;
+            }
+            return -1;
+        }
+
         public static bool ProbeTcpReachable(string hostPort, int timeoutMs)
         {
+            long dummy;
+            return ProbeTcpReachable(hostPort, timeoutMs, out dummy);
+        }
+
+        public static bool ProbeTcpReachable(string hostPort, int timeoutMs, out long rttMs)
+        {
+            rttMs = long.MaxValue;
             string host;
             int port;
             if (!TryParseHostPort(hostPort, out host, out port)) return false;
@@ -1865,6 +1916,7 @@ namespace iMShare
             TcpClient client = null;
             try
             {
+                var sw = Stopwatch.StartNew();
                 IPAddress ip;
                 if (IPAddress.TryParse(host, out ip))
                 {
@@ -1878,7 +1930,13 @@ namespace iMShare
                 bool ok = ar.AsyncWaitHandle.WaitOne(timeoutMs, false);
                 if (!ok) return false;
                 client.EndConnect(ar);
-                return client.Connected;
+                sw.Stop();
+                if (client.Connected)
+                {
+                    rttMs = Math.Max(1L, sw.ElapsedMilliseconds);
+                    return true;
+                }
+                return false;
             }
             catch
             {
@@ -1898,7 +1956,18 @@ namespace iMShare
             var result = new List<string>();
             if (candidates == null || candidates.Count == 0) return result;
 
+            lock (_relayCacheLock)
+            {
+                if (_probedRelayCache != null && (DateTime.UtcNow - _probedRelayCacheTime).TotalMinutes < 3)
+                {
+                    return new List<string>(_probedRelayCache);
+                }
+            }
+
             bool[] flags = new bool[candidates.Count];
+            long[] rtts = new long[candidates.Count];
+            for (int i = 0; i < candidates.Count; i++) rtts[i] = long.MaxValue;
+
             using (var cde = new CountdownEvent(candidates.Count))
             {
                 for (int i = 0; i < candidates.Count; i++)
@@ -1909,7 +1978,9 @@ namespace iMShare
                     {
                         try
                         {
-                            flags[idx] = ProbeTcpReachable(addr, timeoutMs);
+                            long rtt;
+                            flags[idx] = ProbeTcpReachable(addr, timeoutMs, out rtt);
+                            rtts[idx] = rtt;
                         }
                         catch
                         {
@@ -1921,12 +1992,39 @@ namespace iMShare
                         }
                     });
                 }
-                cde.Wait(timeoutMs + 800);
+                cde.Wait(timeoutMs + 600);
             }
 
+            var ranked = new List<KeyValuePair<string, long>>();
             for (int i = 0; i < candidates.Count; i++)
             {
-                if (flags[i]) result.Add(candidates[i]);
+                if (flags[i])
+                {
+                    ranked.Add(new KeyValuePair<string, long>(candidates[i], rtts[i]));
+                }
+            }
+            ranked.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b)
+            {
+                return a.Value.CompareTo(b.Value);
+            });
+
+            lock (_relayCacheLock)
+            {
+                foreach (var kv in ranked)
+                {
+                    result.Add(kv.Key);
+                    _lastRelayRtts[kv.Key] = kv.Value;
+                }
+                if (result.Count > 0)
+                {
+                    _probedRelayCache = new List<string>(result);
+                    _probedRelayCacheTime = DateTime.UtcNow;
+                }
+            }
+
+            if (ranked.Count > 0)
+            {
+                AppLogger.Log(string.Format("Fastest reachable relay: {0} ({1}ms)", ranked[0].Key, ranked[0].Value));
             }
             return result;
         }
@@ -2001,7 +2099,11 @@ namespace iMShare
 
                 var f1 = new Dictionary<string, string> { { "--relay", customAddr } };
                 if (!string.IsNullOrEmpty(customPass)) f1["--pass"] = customPass;
-                if (isSender) f1["--transport"] = "auto";
+                if (isSender)
+                {
+                    f1["--transport"] = "auto";
+                    f1["--transfers"] = "8";
+                }
                 list.Add(new RelayStrategy("Custom Relay (" + customAddr + ")", f1) { RelayAddress = customAddr, ClearProxyEnv = true });
 
                 var f2 = new Dictionary<string, string> { { "--relay", customAddr }, { "--internal-dns", null } };
@@ -2023,8 +2125,18 @@ namespace iMShare
                 return list;
             }
 
+            bool skipFullProbe = false;
+            if (!string.IsNullOrEmpty(preferredPeerRelay))
+            {
+                long peerRtt;
+                if (GetRelayRttMs(preferredPeerRelay) > 0 || ProbeTcpReachable(preferredPeerRelay.Trim(), 1200, out peerRtt))
+                {
+                    skipFullProbe = true;
+                }
+            }
+
             List<string> pool = DiscoverPublicRelays();
-            List<string> reachable = ProbeReachableRelays(pool, 1600);
+            List<string> reachable = skipFullProbe ? new List<string> { preferredPeerRelay.Trim() } : ProbeReachableRelays(pool, 1400);
             anyPort9009Reachable = reachable.Count > 0;
 
             string primaryRelay = reachable.Count > 0 ? reachable[0] : pool[0];
@@ -2034,7 +2146,11 @@ namespace iMShare
             {
                 string peerAddr = preferredPeerRelay.Trim();
                 var p1 = new Dictionary<string, string> { { "--relay", peerAddr } };
-                if (isSender) p1["--transport"] = "auto";
+                if (isSender)
+                {
+                    p1["--transport"] = "auto";
+                    p1["--transfers"] = "8";
+                }
                 list.Add(new RelayStrategy("Peer Relay (" + peerAddr + ")", p1) { RelayAddress = peerAddr, ClearProxyEnv = true });
 
                 var p2 = new Dictionary<string, string> { { "--relay", peerAddr }, { "--internal-dns", null } };
@@ -2050,15 +2166,12 @@ namespace iMShare
             if (anyPort9009Reachable)
             {
                 var s1 = new Dictionary<string, string>();
-                if (isSender || !string.IsNullOrEmpty(preferredPeerRelay))
+                s1["--relay"] = primaryRelay;
+                if (isSender)
                 {
-                    s1["--relay"] = primaryRelay;
+                    s1["--transport"] = "auto";
+                    s1["--transfers"] = "8";
                 }
-                else
-                {
-                    s1["--relay"] = primaryRelay;
-                }
-                if (isSender) s1["--transport"] = "auto";
                 list.Add(new RelayStrategy("Public Relay (" + primaryRelay + ")", s1) { RelayAddress = primaryRelay, ClearProxyEnv = true });
 
                 var s2 = new Dictionary<string, string>
@@ -2173,13 +2286,17 @@ namespace iMShare
         public static void AppendDebugLog(string text)
         {
             if (string.IsNullOrEmpty(text)) return;
-            lock (_debugLock)
+            bool isProgressBarLine = Regex.IsMatch(text, @"\d+%\s*\|");
+            if (!isProgressBarLine)
             {
-                if (_debugLogBuffer.Length > 200000) _debugLogBuffer.Remove(0, 50000);
-                _debugLogBuffer.Append(text);
+                lock (_debugLock)
+                {
+                    if (_debugLogBuffer.Length > 200000) _debugLogBuffer.Remove(0, 50000);
+                    _debugLogBuffer.Append(text);
+                }
+                AppLogger.Log(text);
             }
-            AppLogger.Log(text);
-            if (DebugLogAppended != null)
+            if (DebugLogAppended != null && !isProgressBarLine)
             {
                 try { DebugLogAppended(text); } catch { }
             }
@@ -3280,9 +3397,38 @@ namespace iMShare
             return path;
         }
 
+        private sealed class HoverGlowState
+        {
+            public DropShadowEffect Effect;
+            public double NormalBlur;
+            public double HoverBlur;
+            public double NormalOpacity;
+            public double HoverOpacity;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<FrameworkElement, HoverGlowState> _hoverGlowStates =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<FrameworkElement, HoverGlowState>();
+
         public static void AttachHoverGlow(FrameworkElement element, Color glowColor, double normalBlur = 10, double hoverBlur = 28, double normalOpacity = 0.5, double hoverOpacity = 1.0)
         {
             if (element == null) return;
+            HoverGlowState state;
+            if (_hoverGlowStates.TryGetValue(element, out state))
+            {
+                state.NormalBlur = normalBlur;
+                state.HoverBlur = hoverBlur;
+                state.NormalOpacity = normalOpacity;
+                state.HoverOpacity = hoverOpacity;
+                if (state.Effect != null)
+                {
+                    state.Effect.Color = glowColor;
+                    state.Effect.BlurRadius = normalBlur;
+                    state.Effect.Opacity = normalOpacity;
+                    element.Effect = state.Effect;
+                }
+                return;
+            }
+
             var effect = new DropShadowEffect
             {
                 Color = glowColor,
@@ -3290,21 +3436,30 @@ namespace iMShare
                 ShadowDepth = 0,
                 Opacity = normalOpacity
             };
+            state = new HoverGlowState
+            {
+                Effect = effect,
+                NormalBlur = normalBlur,
+                HoverBlur = hoverBlur,
+                NormalOpacity = normalOpacity,
+                HoverOpacity = hoverOpacity
+            };
+            _hoverGlowStates.Add(element, state);
             element.Effect = effect;
 
             element.MouseEnter += (s, e) =>
             {
-                var blurAnim = new DoubleAnimation(hoverBlur, TimeSpan.FromMilliseconds(160));
-                var opacAnim = new DoubleAnimation(hoverOpacity, TimeSpan.FromMilliseconds(160));
-                effect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, blurAnim);
-                effect.BeginAnimation(DropShadowEffect.OpacityProperty, opacAnim);
+                var blurAnim = new DoubleAnimation(state.HoverBlur, TimeSpan.FromMilliseconds(160));
+                var opacAnim = new DoubleAnimation(state.HoverOpacity, TimeSpan.FromMilliseconds(160));
+                state.Effect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, blurAnim);
+                state.Effect.BeginAnimation(DropShadowEffect.OpacityProperty, opacAnim);
             };
             element.MouseLeave += (s, e) =>
             {
-                var blurAnim = new DoubleAnimation(normalBlur, TimeSpan.FromMilliseconds(200));
-                var opacAnim = new DoubleAnimation(normalOpacity, TimeSpan.FromMilliseconds(200));
-                effect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, blurAnim);
-                effect.BeginAnimation(DropShadowEffect.OpacityProperty, opacAnim);
+                var blurAnim = new DoubleAnimation(state.NormalBlur, TimeSpan.FromMilliseconds(200));
+                var opacAnim = new DoubleAnimation(state.NormalOpacity, TimeSpan.FromMilliseconds(200));
+                state.Effect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, blurAnim);
+                state.Effect.BeginAnimation(DropShadowEffect.OpacityProperty, opacAnim);
             };
         }
 
@@ -3624,7 +3779,7 @@ namespace iMShare
         public static System.Drawing.Imaging.ImageCodecInfo GetJpegEncoder()
         {
             if (_jpegEncoder != null) return _jpegEncoder;
-            foreach (var codec in System.Drawing.Imaging.ImageCodecInfo.GetImageDecoders())
+            foreach (var codec in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders())
             {
                 if (codec.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid)
                 {
@@ -3739,8 +3894,10 @@ namespace iMShare
                         string procName = "Application";
                         try
                         {
-                            var p = Process.GetProcessById((int)pid);
-                            procName = p.ProcessName;
+                            using (var p = Process.GetProcessById((int)pid))
+                            {
+                                procName = p.ProcessName;
+                            }
                         }
                         catch { }
 
@@ -3825,13 +3982,142 @@ namespace iMShare
         private static System.Drawing.Graphics _cachedScaledG = null;
         private static int _cachedScaledW = 0;
         private static int _cachedScaledH = 0;
+        private static System.Drawing.Bitmap _cachedRelayBmp = null;
+        private static System.Drawing.Graphics _cachedRelayG = null;
+        private static int _cachedRelayW = 0;
+        private static int _cachedRelayH = 0;
         private static readonly object _captureLock = new object();
         private static MemoryStream _captureMs = new MemoryStream(256 * 1024);
+        private static MemoryStream _relayMs = new MemoryStream(128 * 1024);
+        private static long _lastFrameHash = 0;
 
-        public static byte[] CaptureTarget(WindowCaptureItem target, System.Drawing.Imaging.ImageCodecInfo encoder, System.Drawing.Imaging.EncoderParameters encParams, bool drawCursor, int maxDimension, out int outWidth, out int outHeight)
+        public static void ReleaseBuffers()
+        {
+            lock (_captureLock)
+            {
+                if (_cachedCaptureG != null) { try { _cachedCaptureG.Dispose(); } catch { } _cachedCaptureG = null; }
+                if (_cachedCaptureBmp != null) { try { _cachedCaptureBmp.Dispose(); } catch { } _cachedCaptureBmp = null; }
+                if (_cachedScaledG != null) { try { _cachedScaledG.Dispose(); } catch { } _cachedScaledG = null; }
+                if (_cachedScaledBmp != null) { try { _cachedScaledBmp.Dispose(); } catch { } _cachedScaledBmp = null; }
+                if (_cachedRelayG != null) { try { _cachedRelayG.Dispose(); } catch { } _cachedRelayG = null; }
+                if (_cachedRelayBmp != null) { try { _cachedRelayBmp.Dispose(); } catch { } _cachedRelayBmp = null; }
+                _cachedCapW = 0; _cachedCapH = 0;
+                _cachedScaledW = 0; _cachedScaledH = 0;
+                _cachedRelayW = 0; _cachedRelayH = 0;
+                _lastFrameHash = 0;
+            }
+        }
+
+        private static long ComputeQuickFrameHash(System.Drawing.Bitmap bmp)
+        {
+            if (bmp == null) return 0;
+            System.Drawing.Imaging.BitmapData bd = null;
+            try
+            {
+                bd = bmp.LockBits(new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+                long hash = 1469598103934665603L;
+                int stepY = Math.Max(1, bmp.Height / 8);
+                int stepX = Math.Max(1, bmp.Width / 8);
+                for (int py = stepY / 2; py < bmp.Height; py += stepY)
+                {
+                    IntPtr rowPtr = IntPtr.Add(bd.Scan0, py * bd.Stride);
+                    for (int px = stepX / 2; px < bmp.Width; px += stepX)
+                    {
+                        int pixel = Marshal.ReadInt32(rowPtr, px * 4);
+                        hash ^= (uint)pixel;
+                        hash *= 1099511628211L;
+                    }
+                }
+                return hash == 0 ? 1 : hash;
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                if (bd != null)
+                {
+                    try { bmp.UnlockBits(bd); } catch { }
+                }
+            }
+        }
+
+        public static byte[] EncodeAdaptiveRelayFrame(System.Drawing.Imaging.ImageCodecInfo encoder, int maxDim, long quality)
+        {
+            if (encoder == null) return null;
+            lock (_captureLock)
+            {
+                if (_cachedCaptureBmp == null) return null;
+                try
+                {
+                    int w = _cachedCaptureBmp.Width;
+                    int h = _cachedCaptureBmp.Height;
+                    int maxSide = Math.Max(w, h);
+                    int targetW = w;
+                    int targetH = h;
+                    if (maxDim > 0 && maxSide > maxDim)
+                    {
+                        double ratio = (double)maxDim / maxSide;
+                        targetW = Math.Max(16, (int)(w * ratio)) & ~1;
+                        targetH = Math.Max(16, (int)(h * ratio)) & ~1;
+                    }
+
+                    System.Drawing.Bitmap srcBmp = _cachedCaptureBmp;
+                    if (targetW != w || targetH != h)
+                    {
+                        if (_cachedRelayBmp == null || _cachedRelayW != targetW || _cachedRelayH != targetH)
+                        {
+                            if (_cachedRelayG != null) { try { _cachedRelayG.Dispose(); } catch { } _cachedRelayG = null; }
+                            if (_cachedRelayBmp != null) { try { _cachedRelayBmp.Dispose(); } catch { } _cachedRelayBmp = null; }
+                            _cachedRelayW = targetW;
+                            _cachedRelayH = targetH;
+                            _cachedRelayBmp = new System.Drawing.Bitmap(targetW, targetH, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+                            _cachedRelayG = System.Drawing.Graphics.FromImage(_cachedRelayBmp);
+                            _cachedRelayG.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                            _cachedRelayG.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighSpeed;
+                            _cachedRelayG.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                            _cachedRelayG.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+                        }
+                        _cachedRelayG.DrawImage(_cachedCaptureBmp, 0, 0, targetW, targetH);
+                        srcBmp = _cachedRelayBmp;
+                    }
+
+                    if (_relayMs == null) _relayMs = new MemoryStream(128 * 1024);
+                    using (var ep = new System.Drawing.Imaging.EncoderParameters(1))
+                    {
+                        ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                        try
+                        {
+                            _relayMs.SetLength(0);
+                            srcBmp.Save(_relayMs, encoder, ep);
+                            if (_relayMs.Length > 180 * 1024 && quality > 42L)
+                            {
+                                ep.Param[0].Dispose();
+                                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 40L);
+                                _relayMs.SetLength(0);
+                                srcBmp.Save(_relayMs, encoder, ep);
+                            }
+                            return _relayMs.ToArray();
+                        }
+                        finally
+                        {
+                            try { if (ep.Param[0] != null) ep.Param[0].Dispose(); } catch { }
+                        }
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        public static byte[] CaptureTarget(WindowCaptureItem target, System.Drawing.Imaging.ImageCodecInfo encoder, System.Drawing.Imaging.EncoderParameters encParams, bool drawCursor, int maxDimension, bool forceEncode, out int outWidth, out int outHeight, out bool frameChanged)
         {
             outWidth = 0;
             outHeight = 0;
+            frameChanged = true;
             if (target == null) return null;
 
             int x = 0, y = 0, w = 0, h = 0;
@@ -3874,6 +4160,7 @@ namespace iMShare
                         _cachedCapH = h;
                         _cachedCaptureBmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
                         _cachedCaptureG = System.Drawing.Graphics.FromImage(_cachedCaptureBmp);
+                        _lastFrameHash = 0;
                     }
 
                     IntPtr destDc = IntPtr.Zero;
@@ -3930,11 +4217,22 @@ namespace iMShare
                         }
                     }
 
-                    // Scaled resolution handling
-                    if (maxDimension > 0 && w > maxDimension)
+                    long frameHash = ComputeQuickFrameHash(_cachedCaptureBmp);
+                    if (!forceEncode && frameHash != 0 && frameHash == _lastFrameHash)
                     {
-                        int targetW = maxDimension & ~1;
-                        int targetH = Math.Max(10, (int)(h * ((double)maxDimension / w))) & ~1;
+                        frameChanged = false;
+                        return null;
+                    }
+                    _lastFrameHash = frameHash;
+                    frameChanged = true;
+
+                    // Scaled resolution handling (supports landscape and portrait)
+                    int maxSide = Math.Max(w, h);
+                    if (maxDimension > 0 && maxSide > maxDimension)
+                    {
+                        double ratio = (double)maxDimension / maxSide;
+                        int targetW = Math.Max(16, (int)(w * ratio)) & ~1;
+                        int targetH = Math.Max(16, (int)(h * ratio)) & ~1;
 
                         if (_cachedScaledBmp == null || _cachedScaledW != targetW || _cachedScaledH != targetH)
                         {
@@ -3985,8 +4283,10 @@ namespace iMShare
         private readonly object _writeLock = new object();
         private readonly AutoResetEvent _frameSignal = new AutoResetEvent(false);
         private volatile byte[] _pendingFrame = null;
+        private byte[] _sendBuf = new byte[64 * 1024];
         private Thread _senderThread;
         private volatile bool _isRunning = true;
+        private int _closed = 0;
 
         public bool IsConnected { get { return _isRunning && Client != null && Client.Connected; } }
 
@@ -3998,10 +4298,11 @@ namespace iMShare
                 try
                 {
                     Client.NoDelay = true;
-                    Client.SendTimeout = 2500;
-                    Client.ReceiveTimeout = 4500;
-                    Client.SendBufferSize = 64 * 1024;
-                    Client.ReceiveBufferSize = 64 * 1024;
+                    Client.SendTimeout = 4000;
+                    Client.ReceiveTimeout = 0;
+                    Client.SendBufferSize = 512 * 1024;
+                    Client.ReceiveBufferSize = 512 * 1024;
+                    Client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 }
                 catch { }
             }
@@ -4013,7 +4314,7 @@ namespace iMShare
         {
             if (!_isRunning || Client == null || !Client.Connected) return;
             _pendingFrame = frame;
-            _frameSignal.Set();
+            try { _frameSignal.Set(); } catch { }
         }
 
         private void SenderLoop()
@@ -4022,14 +4323,20 @@ namespace iMShare
             {
                 try
                 {
-                    _frameSignal.WaitOne(1000);
+                    bool signaled = _frameSignal.WaitOne(5000);
                     if (!_isRunning) break;
 
-                    byte[] frame = _pendingFrame;
-                    _pendingFrame = null;
+                    byte[] frame = Interlocked.Exchange(ref _pendingFrame, null);
                     if (frame != null && frame.Length > 0)
                     {
                         if (!SendPacketDirect(0x01, frame))
+                        {
+                            break;
+                        }
+                    }
+                    else if (!signaled)
+                    {
+                        if (!SendPacketDirect(0x00, null))
                         {
                             break;
                         }
@@ -4045,23 +4352,26 @@ namespace iMShare
 
         public bool SendPacketDirect(byte type, byte[] payload)
         {
-            if (Client == null || !Client.Connected) return false;
+            if (!_isRunning || Client == null || !Client.Connected) return false;
             try
             {
                 lock (_writeLock)
                 {
                     int len = payload != null ? payload.Length : 0;
-                    byte[] header = new byte[5];
-                    header[0] = type;
-                    Array.Copy(BitConverter.GetBytes(len), 0, header, 1, 4);
-
-                    var stream = Client.GetStream();
-                    stream.Write(header, 0, 5);
+                    int total = 5 + len;
+                    if (_sendBuf.Length < total)
+                    {
+                        _sendBuf = new byte[Math.Max(total, _sendBuf.Length * 2)];
+                    }
+                    _sendBuf[0] = type;
+                    Array.Copy(BitConverter.GetBytes(len), 0, _sendBuf, 1, 4);
                     if (len > 0)
                     {
-                        stream.Write(payload, 0, len);
+                        Array.Copy(payload, 0, _sendBuf, 5, len);
                     }
-                    stream.Flush();
+
+                    var stream = Client.GetStream();
+                    stream.Write(_sendBuf, 0, total);
                     return true;
                 }
             }
@@ -4073,90 +4383,236 @@ namespace iMShare
 
         public void Close()
         {
+            if (Interlocked.Exchange(ref _closed, 1) != 0) return;
             _isRunning = false;
             try { _frameSignal.Set(); } catch { }
             try { if (Client != null) Client.Close(); } catch { }
+            try { _frameSignal.Dispose(); } catch { }
         }
     }
 
     public class FastMqttClient : IDisposable
     {
+        private struct MqttEndpoint
+        {
+            public bool IsWebSocket;
+            public string Host;
+            public int Port;
+            public string WsUrl;
+        }
+
+        private static readonly MqttEndpoint[] Endpoints = new MqttEndpoint[]
+        {
+            new MqttEndpoint { IsWebSocket = false, Host = "broker.hivemq.com", Port = 1883 },
+            new MqttEndpoint { IsWebSocket = false, Host = "broker.emqx.io", Port = 1883 },
+            new MqttEndpoint { IsWebSocket = true, WsUrl = "wss://broker.hivemq.com:8884/mqtt" },
+            new MqttEndpoint { IsWebSocket = true, WsUrl = "wss://broker.emqx.io:8084/mqtt" }
+        };
+
+        private sealed class WsByteReader
+        {
+            private readonly ClientWebSocket _ws;
+            private readonly byte[] _recvChunk = new byte[16384];
+            private byte[] _buf = new byte[32768];
+            private int _pos = 0;
+            private int _len = 0;
+
+            public WsByteReader(ClientWebSocket ws)
+            {
+                _ws = ws;
+            }
+
+            private void Fill()
+            {
+                _pos = 0;
+                _len = 0;
+                while (_len == 0)
+                {
+                    var res = _ws.ReceiveAsync(new ArraySegment<byte>(_recvChunk), CancellationToken.None).GetAwaiter().GetResult();
+                    if (res.MessageType == WebSocketMessageType.Close) throw new IOException("WS closed");
+                    if (res.Count > 0)
+                    {
+                        if (_buf.Length < res.Count) _buf = new byte[res.Count];
+                        Array.Copy(_recvChunk, 0, _buf, 0, res.Count);
+                        _len = res.Count;
+                    }
+                }
+            }
+
+            public int ReadByte()
+            {
+                if (_pos >= _len) Fill();
+                return _buf[_pos++];
+            }
+
+            public void ReadExact(byte[] dst, int offset, int count)
+            {
+                int read = 0;
+                while (read < count)
+                {
+                    if (_pos >= _len) Fill();
+                    int avail = _len - _pos;
+                    int take = Math.Min(avail, count - read);
+                    Array.Copy(_buf, _pos, dst, offset + read, take);
+                    _pos += take;
+                    read += take;
+                }
+            }
+        }
+
         private TcpClient _tcp;
         private Stream _stream;
+        private ClientWebSocket _ws;
+        private WsByteReader _wsReader;
         private readonly object _writeLock = new object();
-        private bool _disposed = false;
+        private volatile bool _disposed = false;
         private System.Threading.Timer _pingTimer;
         private readonly List<string> _subscriptions = new List<string>();
         private readonly object _subLock = new object();
-        private bool _isReconnecting = false;
+        private int _reconnectingFlag = 0;
+        private int _reconnectBackoffMs = 1500;
         private string _clientId;
+        private int _endpointCursor = 0;
 
         public event Action<string, string> OnMessage;
         public event Action<string, byte[]> OnBinaryMessage;
 
-        public bool IsConnected { get { return _tcp != null && _tcp.Connected && !_disposed; } }
+        public bool IsConnected
+        {
+            get
+            {
+                if (_disposed) return false;
+                if (_ws != null) return _ws.State == WebSocketState.Open;
+                return _tcp != null && _tcp.Connected;
+            }
+        }
+
+        private void CloseTransport()
+        {
+            lock (_writeLock)
+            {
+                try { if (_stream != null) _stream.Close(); } catch { }
+                try { if (_tcp != null) _tcp.Close(); } catch { }
+                try { if (_ws != null) { if (_ws.State == WebSocketState.Open) _ws.Abort(); _ws.Dispose(); } } catch { }
+                _stream = null;
+                _tcp = null;
+                _ws = null;
+                _wsReader = null;
+            }
+        }
+
+        private void SendRaw(byte[] data)
+        {
+            lock (_writeLock)
+            {
+                if (_ws != null && _ws.State == WebSocketState.Open)
+                {
+                    _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, CancellationToken.None).GetAwaiter().GetResult();
+                }
+                else if (_stream != null && _tcp != null && _tcp.Connected)
+                {
+                    _stream.Write(data, 0, data.Length);
+                }
+                else
+                {
+                    throw new IOException("MQTT not connected");
+                }
+            }
+        }
 
         public bool Connect()
         {
             if (_disposed) return false;
-            try
+            CloseTransport();
+
+            if (string.IsNullOrEmpty(_clientId))
             {
-                lock (_writeLock)
+                _clientId = "im_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            }
+
+            int startIdx = _endpointCursor % Endpoints.Length;
+            for (int attempt = 0; attempt < Endpoints.Length; attempt++)
+            {
+                if (_disposed) return false;
+                int idx = (startIdx + attempt) % Endpoints.Length;
+                MqttEndpoint ep = Endpoints[idx];
+
+                try
                 {
-                    try { if (_stream != null) _stream.Close(); } catch { }
-                    try { if (_tcp != null) _tcp.Close(); } catch { }
-                    _stream = null;
-                    _tcp = null;
-                }
-
-                if (string.IsNullOrEmpty(_clientId))
-                {
-                    _clientId = "im_" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                }
-
-                _tcp = new TcpClient();
-                var ar = _tcp.BeginConnect("broker.hivemq.com", 1883, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(4000) || !_tcp.Connected) return false;
-                _tcp.EndConnect(ar);
-                _tcp.NoDelay = true;
-                _tcp.SendTimeout = 5000;
-                _tcp.ReceiveTimeout = 0; // Infinite wait: read thread blocks until bytes arrive
-                _stream = _tcp.GetStream();
-
-                byte[] conn = MakeConnect(_clientId);
-                lock (_writeLock) { if (_stream != null) _stream.Write(conn, 0, conn.Length); }
-
-                byte[] ack = new byte[4];
-                ReadExact(_stream, ack, 0, 4);
-
-                if (_pingTimer == null)
-                {
-                    _pingTimer = new System.Threading.Timer(delegate { SendPing(); }, null, 15000, 15000);
-                }
-
-                // Re-subscribe to any registered topics
-                lock (_subLock)
-                {
-                    foreach (var topic in _subscriptions)
+                    if (!ep.IsWebSocket)
                     {
-                        try
+                        var tcp = new TcpClient();
+                        var ar = tcp.BeginConnect(ep.Host, ep.Port, null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(2800) || !tcp.Connected)
                         {
-                            byte[] sub = MakeSubscribe(topic, 1);
-                            lock (_writeLock) { if (_stream != null) _stream.Write(sub, 0, sub.Length); }
+                            try { tcp.Close(); } catch { }
+                            continue;
                         }
-                        catch { }
-                    }
-                }
+                        tcp.EndConnect(ar);
+                        tcp.NoDelay = true;
+                        tcp.SendTimeout = 5000;
+                        tcp.ReceiveTimeout = 0;
+                        tcp.SendBufferSize = 256 * 1024;
+                        tcp.ReceiveBufferSize = 256 * 1024;
+                        lock (_writeLock)
+                        {
+                            _tcp = tcp;
+                            _stream = tcp.GetStream();
+                        }
 
-                var t = new Thread(ReadLoop) { IsBackground = true };
-                t.Start();
-                return true;
+                        byte[] conn = MakeConnect(_clientId);
+                        SendRaw(conn);
+                        byte[] ack = new byte[4];
+                        ReadExact(_stream, ack, 0, 4);
+                    }
+                    else
+                    {
+                        var ws = new ClientWebSocket();
+                        ws.Options.AddSubProtocol("mqtt");
+                        using (var cts = new CancellationTokenSource(4500))
+                        {
+                            ws.ConnectAsync(new Uri(ep.WsUrl), cts.Token).GetAwaiter().GetResult();
+                        }
+                        var reader = new WsByteReader(ws);
+                        lock (_writeLock)
+                        {
+                            _ws = ws;
+                            _wsReader = reader;
+                        }
+                        byte[] conn = MakeConnect(_clientId);
+                        SendRaw(conn);
+                        byte[] ack = new byte[4];
+                        reader.ReadExact(ack, 0, 4);
+                    }
+
+                    _endpointCursor = idx;
+                    _reconnectBackoffMs = 1500;
+
+                    if (_pingTimer == null)
+                    {
+                        _pingTimer = new System.Threading.Timer(delegate { SendPing(); }, null, 15000, 15000);
+                    }
+
+                    List<string> subsCopy;
+                    lock (_subLock) { subsCopy = new List<string>(_subscriptions); }
+                    foreach (var topic in subsCopy)
+                    {
+                        try { SendRaw(MakeSubscribe(topic, 1)); } catch { }
+                    }
+
+                    var t = new Thread(ReadLoop) { IsBackground = true };
+                    t.Start();
+                    return true;
+                }
+                catch
+                {
+                    CloseTransport();
+                }
             }
-            catch
-            {
-                TriggerReconnect();
-                return false;
-            }
+
+            _endpointCursor = (_endpointCursor + 1) % Endpoints.Length;
+            TriggerReconnect();
+            return false;
         }
 
         private void SendPing()
@@ -4164,13 +4620,7 @@ namespace iMShare
             if (_disposed || !IsConnected) return;
             try
             {
-                lock (_writeLock)
-                {
-                    if (_stream != null && _tcp != null && _tcp.Connected)
-                    {
-                        _stream.Write(new byte[] { 0xC0, 0x00 }, 0, 2);
-                    }
-                }
+                SendRaw(new byte[] { 0xC0, 0x00 });
             }
             catch
             {
@@ -4180,15 +4630,25 @@ namespace iMShare
 
         private void TriggerReconnect()
         {
-            if (_disposed || _isReconnecting) return;
-            _isReconnecting = true;
+            if (_disposed) return;
+            if (Interlocked.CompareExchange(ref _reconnectingFlag, 1, 0) != 0) return;
+
+            int waitMs = _reconnectBackoffMs;
+            _reconnectBackoffMs = Math.Min(15000, _reconnectBackoffMs * 2);
+
             ThreadPool.QueueUserWorkItem(delegate
             {
-                Thread.Sleep(1500);
-                _isReconnecting = false;
-                if (!_disposed && !IsConnected)
+                try
                 {
-                    Connect();
+                    Thread.Sleep(waitMs);
+                    if (!_disposed && !IsConnected)
+                    {
+                        Connect();
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _reconnectingFlag, 0);
                 }
             });
         }
@@ -4207,12 +4667,7 @@ namespace iMShare
                     TriggerReconnect();
                     return;
                 }
-                byte[] sub = MakeSubscribe(topic, 1);
-                lock (_writeLock)
-                {
-                    var s = _stream;
-                    if (s != null) s.Write(sub, 0, sub.Length);
-                }
+                SendRaw(MakeSubscribe(topic, 1));
             }
             catch
             {
@@ -4229,12 +4684,7 @@ namespace iMShare
                     TriggerReconnect();
                     return;
                 }
-                byte[] pub = MakePublish(topic, Encoding.UTF8.GetBytes(message ?? ""));
-                lock (_writeLock)
-                {
-                    var s = _stream;
-                    if (s != null) s.Write(pub, 0, pub.Length);
-                }
+                SendRaw(MakePublish(topic, Encoding.UTF8.GetBytes(message ?? "")));
             }
             catch
             {
@@ -4251,17 +4701,50 @@ namespace iMShare
                     if (!IsConnected) TriggerReconnect();
                     return;
                 }
-                byte[] pub = MakePublish(topic, payload);
-                lock (_writeLock)
-                {
-                    var s = _stream;
-                    if (s != null) s.Write(pub, 0, pub.Length);
-                }
+                SendRaw(MakePublish(topic, payload));
             }
             catch
             {
                 TriggerReconnect();
             }
+        }
+
+        private int ReadByteUnified()
+        {
+            if (_wsReader != null) return _wsReader.ReadByte();
+            var s = _stream;
+            if (s == null) return -1;
+            return s.ReadByte();
+        }
+
+        private void ReadExactUnified(byte[] buf, int offset, int count)
+        {
+            if (_wsReader != null)
+            {
+                _wsReader.ReadExact(buf, offset, count);
+                return;
+            }
+            var s = _stream;
+            if (s == null) throw new IOException("Closed");
+            ReadExact(s, buf, offset, count);
+        }
+
+        private int ReadMqttLengthUnified()
+        {
+            int multiplier = 1;
+            int value = 0;
+            int digit;
+            int steps = 0;
+            do
+            {
+                digit = ReadByteUnified();
+                if (digit < 0) return -1;
+                value += (digit & 127) * multiplier;
+                multiplier *= 128;
+                steps++;
+                if (steps > 4) return -1;
+            } while ((digit & 128) != 0);
+            return value;
         }
 
         private void ReadLoop()
@@ -4270,51 +4753,41 @@ namespace iMShare
             {
                 while (IsConnected)
                 {
-                    var s = _stream;
-                    if (s == null) break;
-                    int pkt = s.ReadByte();
+                    int pkt = ReadByteUnified();
                     if (pkt < 0) break;
-                    int len = ReadMqttLength(s);
-                    byte[] data = new byte[len];
-                    ReadExact(s, data, 0, len);
+                    int len = ReadMqttLengthUnified();
+                    if (len < 0 || len > 2 * 1024 * 1024) break;
 
-                    if ((pkt & 0xF0) == 0x30)
+                    byte[] data = new byte[len];
+                    if (len > 0) ReadExactUnified(data, 0, len);
+
+                    if ((pkt & 0xF0) == 0x30 && len >= 2)
                     {
                         int tLen = (data[0] << 8) | data[1];
+                        if (tLen < 0 || 2 + tLen > len) continue;
                         string topic = Encoding.UTF8.GetString(data, 2, tLen);
-                        int payloadOffset = 2 + tLen;
+                        int qos = (pkt >> 1) & 0x03;
+                        int payloadOffset = 2 + tLen + (qos > 0 ? 2 : 0);
+                        if (payloadOffset > len) continue;
                         int pLen = len - payloadOffset;
 
-                        if (OnBinaryMessage != null)
+                        var bHandler = OnBinaryMessage;
+                        if (bHandler != null)
                         {
                             byte[] payload = new byte[pLen];
-                            Array.Copy(data, payloadOffset, payload, 0, pLen);
-                            var bHandler = OnBinaryMessage;
-                            if (bHandler != null)
-                            {
-                                ThreadPool.QueueUserWorkItem(delegate
-                                {
-                                    try { bHandler(topic, payload); } catch { }
-                                });
-                            }
+                            if (pLen > 0) Array.Copy(data, payloadOffset, payload, 0, pLen);
+                            try { bHandler(topic, payload); } catch { }
                         }
 
-                        if (OnMessage != null)
+                        var handler = OnMessage;
+                        if (handler != null)
                         {
-                            string msg = Encoding.UTF8.GetString(data, payloadOffset, pLen);
-                            var handler = OnMessage;
-                            if (handler != null)
+                            string msg = pLen > 0 ? Encoding.UTF8.GetString(data, payloadOffset, pLen) : "";
+                            ThreadPool.QueueUserWorkItem(delegate
                             {
-                                ThreadPool.QueueUserWorkItem(delegate
-                                {
-                                    try { handler(topic, msg); } catch { }
-                                });
-                            }
+                                try { handler(topic, msg); } catch { }
+                            });
                         }
-                    }
-                    else if ((pkt & 0xF0) == 0xD0)
-                    {
-                        // PINGRESP keepalive received
                     }
                 }
             }
@@ -4338,59 +4811,47 @@ namespace iMShare
 
         private static byte[] MakeConnect(string clientId)
         {
-            var ms = new MemoryStream();
             byte[] proto = Encoding.UTF8.GetBytes("MQTT");
-            ms.WriteByte(0x00); ms.WriteByte((byte)proto.Length);
-            ms.Write(proto, 0, proto.Length);
-            ms.WriteByte(0x04);
-            ms.WriteByte(0x02);
-            ms.WriteByte(0x00); ms.WriteByte(60);
-
             byte[] cId = Encoding.UTF8.GetBytes(clientId);
-            ms.WriteByte((byte)(cId.Length >> 8)); ms.WriteByte((byte)(cId.Length & 0xFF));
-            ms.Write(cId, 0, cId.Length);
-
-            byte[] body = ms.ToArray();
-            var pkt = new MemoryStream();
+            int bodyLen = 2 + proto.Length + 4 + 2 + cId.Length;
+            var pkt = new MemoryStream(5 + bodyLen);
             pkt.WriteByte(0x10);
-            WriteMqttLength(pkt, body.Length);
-            pkt.Write(body, 0, body.Length);
+            WriteMqttLength(pkt, bodyLen);
+            pkt.WriteByte(0x00); pkt.WriteByte((byte)proto.Length);
+            pkt.Write(proto, 0, proto.Length);
+            pkt.WriteByte(0x04);
+            pkt.WriteByte(0x02);
+            pkt.WriteByte(0x00); pkt.WriteByte(60);
+            pkt.WriteByte((byte)(cId.Length >> 8)); pkt.WriteByte((byte)(cId.Length & 0xFF));
+            pkt.Write(cId, 0, cId.Length);
             return pkt.ToArray();
         }
 
         private static byte[] MakeSubscribe(string topic, ushort packetId)
         {
-            var ms = new MemoryStream();
-            ms.WriteByte((byte)(packetId >> 8)); ms.WriteByte((byte)(packetId & 0xFF));
             byte[] t = Encoding.UTF8.GetBytes(topic);
-            ms.WriteByte((byte)(t.Length >> 8)); ms.WriteByte((byte)(t.Length & 0xFF));
-            ms.Write(t, 0, t.Length);
-            ms.WriteByte(0x00);
-
-            byte[] body = ms.ToArray();
-            var pkt = new MemoryStream();
+            int bodyLen = 2 + 2 + t.Length + 1;
+            var pkt = new MemoryStream(5 + bodyLen);
             pkt.WriteByte(0x82);
-            WriteMqttLength(pkt, body.Length);
-            pkt.Write(body, 0, body.Length);
+            WriteMqttLength(pkt, bodyLen);
+            pkt.WriteByte((byte)(packetId >> 8)); pkt.WriteByte((byte)(packetId & 0xFF));
+            pkt.WriteByte((byte)(t.Length >> 8)); pkt.WriteByte((byte)(t.Length & 0xFF));
+            pkt.Write(t, 0, t.Length);
+            pkt.WriteByte(0x00);
             return pkt.ToArray();
         }
 
         private static byte[] MakePublish(string topic, byte[] payload)
         {
-            var ms = new MemoryStream();
             byte[] t = Encoding.UTF8.GetBytes(topic);
-            ms.WriteByte((byte)(t.Length >> 8)); ms.WriteByte((byte)(t.Length & 0xFF));
-            ms.Write(t, 0, t.Length);
-            if (payload != null && payload.Length > 0)
-            {
-                ms.Write(payload, 0, payload.Length);
-            }
-
-            byte[] body = ms.ToArray();
-            var pkt = new MemoryStream();
+            int pLen = payload != null ? payload.Length : 0;
+            int bodyLen = 2 + t.Length + pLen;
+            var pkt = new MemoryStream(5 + bodyLen);
             pkt.WriteByte(0x30);
-            WriteMqttLength(pkt, body.Length);
-            pkt.Write(body, 0, body.Length);
+            WriteMqttLength(pkt, bodyLen);
+            pkt.WriteByte((byte)(t.Length >> 8)); pkt.WriteByte((byte)(t.Length & 0xFF));
+            pkt.Write(t, 0, t.Length);
+            if (pLen > 0) pkt.Write(payload, 0, pLen);
             return pkt.ToArray();
         }
 
@@ -4405,32 +4866,11 @@ namespace iMShare
             } while (length > 0);
         }
 
-        private static int ReadMqttLength(Stream s)
-        {
-            int multiplier = 1;
-            int value = 0;
-            int digit;
-            do
-            {
-                digit = s.ReadByte();
-                if (digit < 0) return 0;
-                value += (digit & 127) * multiplier;
-                multiplier *= 128;
-            } while ((digit & 128) != 0);
-            return value;
-        }
-
         public void Dispose()
         {
             _disposed = true;
             if (_pingTimer != null) { try { _pingTimer.Dispose(); } catch { } _pingTimer = null; }
-            lock (_writeLock)
-            {
-                try { if (_stream != null) _stream.Close(); } catch { }
-                try { if (_tcp != null) _tcp.Close(); } catch { }
-                _stream = null;
-                _tcp = null;
-            }
+            CloseTransport();
         }
     }
 
@@ -4443,9 +4883,18 @@ namespace iMShare
         private readonly object _viewersLock = new object();
         private bool _isRunning = false;
         private System.Threading.Timer _signalHeartbeatTimer;
+        private int _signalingBusy = 0;
         private FastMqttClient _ctrlMqtt;
         private FastMqttClient _videoMqtt;
         private volatile bool _isRelayPublishing = false;
+        private UdpClient _beaconUdp;
+        private ushort _prevGamepadMask = 0;
+        private long _lastRelayViewerPingMs = 0;
+        private static readonly object _ipCacheLock = new object();
+        private static string _cachedPublicIp = "";
+        private static DateTime _publicIpCacheTime = DateTime.MinValue;
+        private static string _cachedLocalIps = "";
+        private static DateTime _localIpsCacheTime = DateTime.MinValue;
 
         public string HostId { get; private set; }
         public string HostCode { get; private set; }
@@ -4557,7 +5006,11 @@ namespace iMShare
 
             _signalHeartbeatTimer = new System.Threading.Timer(delegate
             {
-                if (_isRunning) PublishSignaling();
+                if (_isRunning && Interlocked.CompareExchange(ref _signalingBusy, 1, 0) == 0)
+                {
+                    try { PublishSignaling(); }
+                    finally { Interlocked.Exchange(ref _signalingBusy, 0); }
+                }
             }, null, 2500, 2500);
 
             _acceptThread = new Thread(AcceptLoop) { IsBackground = true };
@@ -4643,7 +5096,6 @@ namespace iMShare
             {
                 string localIps = GetLocalIps();
                 string publicIp = GetPublicIp();
-                string defaultGw = GetDefaultGateway();
 
                 var ips = new List<string>();
                 if (!string.IsNullOrEmpty(localIps))
@@ -4652,7 +5104,6 @@ namespace iMShare
                         if (!ips.Contains(ip)) ips.Add(ip);
                 }
                 if (!string.IsNullOrEmpty(publicIp) && !ips.Contains(publicIp)) ips.Add(publicIp);
-                if (!string.IsNullOrEmpty(defaultGw) && !ips.Contains(defaultGw)) ips.Add(defaultGw);
 
                 string title = TargetSource != null ? TargetSource.Title : "Screen Share";
                 string payload = string.Format("{0};{1};{2};{3};{4}", string.Join(";", ips.ToArray()), Port, title, Environment.MachineName, HostId);
@@ -4684,12 +5135,14 @@ namespace iMShare
         private void OnViewerJoinAnnounced(string payload)
         {
             if (string.IsNullOrEmpty(payload)) return;
+            _lastRelayViewerPingMs = AppLogger.GetMonotonicMs();
             PublishSignaling();
             try
             {
                 string[] parts = payload.Split(';');
                 int vPort = 10000;
                 var vIps = new List<string>();
+                var myLocalIps = new List<string>(GetLocalIps().Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries));
 
                 for (int i = 0; i < parts.Length; i++)
                 {
@@ -4704,15 +5157,13 @@ namespace iMShare
                         if (IPAddress.TryParse(parts[i].Trim(), out dummy))
                         {
                             string ipStr = parts[i].Trim();
-                            if (!vIps.Contains(ipStr)) vIps.Add(ipStr);
+                            if (!IPAddress.IsLoopback(dummy) && !myLocalIps.Contains(ipStr) && !ipStr.StartsWith("169.254.") && !vIps.Contains(ipStr))
+                            {
+                                vIps.Add(ipStr);
+                            }
                         }
                     }
                 }
-
-                string gw = GetDefaultGateway();
-                if (!string.IsNullOrEmpty(gw) && !vIps.Contains(gw)) vIps.Add(gw);
-                if (!vIps.Contains("172.20.0.1")) vIps.Add("172.20.0.1");
-                if (!vIps.Contains("10.0.0.2")) vIps.Add("10.0.0.2");
 
                 foreach (var vip in vIps)
                 {
@@ -4755,6 +5206,7 @@ namespace iMShare
             {
                 using (var udp = new UdpClient())
                 {
+                    _beaconUdp = udp;
                     udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                     udp.Client.Bind(new IPEndPoint(IPAddress.Any, 9998));
                     while (_isRunning)
@@ -4771,6 +5223,10 @@ namespace iMShare
                 }
             }
             catch { }
+            finally
+            {
+                _beaconUdp = null;
+            }
         }
 
         public static void TryAddUpnpPortMapping(int port)
@@ -4862,6 +5318,7 @@ namespace iMShare
                     byte packetType = headerBuf[0];
                     int payloadLen = BitConverter.ToInt32(headerBuf, 1);
                     if (payloadLen < 0 || payloadLen > 10 * 1024 * 1024) continue;
+                    if (packetType == 0x00 && payloadLen == 0) continue;
 
                     byte[] payload = new byte[payloadLen];
                     r = 0;
@@ -5035,9 +5492,11 @@ namespace iMShare
             if (TargetSource != null && !TargetSource.IsScreen && TargetSource.Hwnd != IntPtr.Zero && NativeMethods.IsWindow(TargetSource.Hwnd))
             {
                 NativeMethods.RECT r;
-                if (NativeMethods.GetWindowRect(TargetSource.Hwnd, out r))
+                if (NativeMethods.GetClientRect(TargetSource.Hwnd, out r))
                 {
-                    bounds = new System.Drawing.Rectangle(r.Left, r.Top, Math.Max(1, r.Right - r.Left), Math.Max(1, r.Bottom - r.Top));
+                    NativeMethods.POINT pt = new NativeMethods.POINT { X = r.Left, Y = r.Top };
+                    NativeMethods.ClientToScreen(TargetSource.Hwnd, ref pt);
+                    bounds = new System.Drawing.Rectangle(pt.X, pt.Y, Math.Max(1, r.Right - r.Left), Math.Max(1, r.Bottom - r.Top));
                 }
                 else
                 {
@@ -5127,6 +5586,17 @@ namespace iMShare
             NativeMethods.keybd_event(bVk, bScan, flags, UIntPtr.Zero);
         }
 
+        private void SyncGamepadKey(ushort mask, ushort bit, byte vk)
+        {
+            bool nowDown = (mask & bit) != 0;
+            bool wasDown = (_prevGamepadMask & bit) != 0;
+            if (nowDown == wasDown) return;
+            byte bScan = (byte)NativeMethods.MapVirtualKey((uint)vk, 0);
+            uint flags = nowDown ? 0u : 0x0002u;
+            if (IsExtendedKey(vk)) flags |= 0x0001u;
+            NativeMethods.keybd_event(vk, bScan, flags, UIntPtr.Zero);
+        }
+
         private void InjectGamepad(byte[] payload)
         {
             if (payload == null || payload.Length < 13) return;
@@ -5134,21 +5604,35 @@ namespace iMShare
             short axisLX = BitConverter.ToInt16(payload, 3);
             short axisLY = BitConverter.ToInt16(payload, 5);
 
-            if ((buttons & 0x0001) != 0) NativeMethods.keybd_event(0x26, 0, 0, UIntPtr.Zero);
-            if ((buttons & 0x0002) != 0) NativeMethods.keybd_event(0x28, 0, 0, UIntPtr.Zero);
-            if ((buttons & 0x0004) != 0) NativeMethods.keybd_event(0x25, 0, 0, UIntPtr.Zero);
-            if ((buttons & 0x0008) != 0) NativeMethods.keybd_event(0x27, 0, 0, UIntPtr.Zero);
-            if ((buttons & 0x1000) != 0) NativeMethods.keybd_event(0x20, 0, 0, UIntPtr.Zero);
-            if ((buttons & 0x2000) != 0) NativeMethods.keybd_event(0x1B, 0, 0, UIntPtr.Zero);
+            ushort newMask = 0;
+            if ((buttons & 0x0001) != 0) newMask |= 0x0001;
+            if ((buttons & 0x0002) != 0) newMask |= 0x0002;
+            if ((buttons & 0x0004) != 0) newMask |= 0x0004;
+            if ((buttons & 0x0008) != 0) newMask |= 0x0008;
+            if ((buttons & 0x1000) != 0) newMask |= 0x0010;
+            if ((buttons & 0x2000) != 0) newMask |= 0x0020;
+            if (axisLX < -16000) newMask |= 0x0040;
+            if (axisLX > 16000) newMask |= 0x0080;
+            if (axisLY > 16000) newMask |= 0x0100;
+            if (axisLY < -16000) newMask |= 0x0200;
 
-            if (axisLX < -16000) NativeMethods.keybd_event(0x41, 0, 0, UIntPtr.Zero);
-            else if (axisLX > 16000) NativeMethods.keybd_event(0x44, 0, 0, UIntPtr.Zero);
-            if (axisLY > 16000) NativeMethods.keybd_event(0x57, 0, 0, UIntPtr.Zero);
-            else if (axisLY < -16000) NativeMethods.keybd_event(0x53, 0, 0, UIntPtr.Zero);
+            SyncGamepadKey(newMask, 0x0001, 0x26);
+            SyncGamepadKey(newMask, 0x0002, 0x28);
+            SyncGamepadKey(newMask, 0x0004, 0x25);
+            SyncGamepadKey(newMask, 0x0008, 0x27);
+            SyncGamepadKey(newMask, 0x0010, 0x20);
+            SyncGamepadKey(newMask, 0x0020, 0x1B);
+            SyncGamepadKey(newMask, 0x0040, 0x41);
+            SyncGamepadKey(newMask, 0x0080, 0x44);
+            SyncGamepadKey(newMask, 0x0100, 0x57);
+            SyncGamepadKey(newMask, 0x0200, 0x53);
+
+            _prevGamepadMask = newMask;
         }
 
         public void ReleaseAllInputs()
         {
+            _prevGamepadMask = 0;
             try
             {
                 NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTUP | NativeMethods.MOUSEEVENTF_RIGHTUP | NativeMethods.MOUSEEVENTF_MIDDLEUP, 0, 0, 0, UIntPtr.Zero);
@@ -5171,87 +5655,107 @@ namespace iMShare
             var jpegEncoder = WindowCaptureHelper.GetJpegEncoder();
             if (jpegEncoder == null) return;
 
-            var encParams = new System.Drawing.Imaging.EncoderParameters(1);
-            encParams.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, Quality);
-
-            int frameIntervalMs = 1000 / TargetFps;
-            var sw = new Stopwatch();
-            long lastRelayPublishTick = 0;
-
-            while (_isRunning)
+            using (var encParams = new System.Drawing.Imaging.EncoderParameters(1))
             {
-                sw.Restart();
+                encParams.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, Quality);
                 try
                 {
-                    int w, h;
-                    bool shouldDrawCursor = DrawCursor && !AllowMouse;
-                    byte[] frame = WindowCaptureHelper.CaptureTarget(TargetSource, jpegEncoder, encParams, shouldDrawCursor, MaxDimension, out w, out h);
-                    if (frame != null && frame.Length > 0)
+                    int frameIntervalMs = 1000 / TargetFps;
+                    var sw = new Stopwatch();
+                    long lastRelayPublishMs = 0;
+                    long lastEncodedMs = 0;
+
+                    while (_isRunning)
                     {
-                        if (LocalFrameCaptured != null)
+                        sw.Restart();
+                        try
                         {
-                            try { LocalFrameCaptured(frame); } catch { }
-                        }
-
-                        ViewerSession[] currentViewers;
-                        lock (_viewersLock)
-                        {
-                            currentViewers = _viewers.ToArray();
-                        }
-
-                        for (int i = 0; i < currentViewers.Length; i++)
-                        {
-                            var session = currentViewers[i];
-                            if (session.IsConnected)
+                            long nowMs = AppLogger.GetMonotonicMs();
+                            bool forceEncode = (nowMs - lastEncodedMs) >= 1500;
+                            int w, h;
+                            bool frameChanged;
+                            bool shouldDrawCursor = DrawCursor && !AllowMouse;
+                            byte[] frame = WindowCaptureHelper.CaptureTarget(TargetSource, jpegEncoder, encParams, shouldDrawCursor, MaxDimension, forceEncode, out w, out h, out frameChanged);
+                            if (frame != null && frame.Length > 0)
                             {
-                                session.EnqueueVideoFrame(frame);
-                            }
-                            else
-                            {
+                                lastEncodedMs = nowMs;
+
+                                if (LocalFrameCaptured != null)
+                                {
+                                    try { LocalFrameCaptured(frame); } catch { }
+                                }
+
+                                ViewerSession[] currentViewers;
                                 lock (_viewersLock)
                                 {
-                                    _viewers.Remove(session);
+                                    currentViewers = _viewers.ToArray();
                                 }
-                                session.Close();
-                            }
-                        }
 
-                        var vMqtt = _videoMqtt;
-                        long nowTick = Environment.TickCount;
-                        if (currentViewers.Length == 0 && !_isRelayPublishing && vMqtt != null && vMqtt.IsConnected && (nowTick - lastRelayPublishTick >= 66))
-                        {
-                            lastRelayPublishTick = nowTick;
-                            if (frame != null && frame.Length > 0 && frame.Length < 250 * 1024)
-                            {
-                                _isRelayPublishing = true;
-                                string cleanCode = Regex.Replace(HostCode ?? "stream", @"[^a-zA-Z0-9_-]", "").ToLowerInvariant();
-                                ThreadPool.QueueUserWorkItem(delegate
+                                for (int i = 0; i < currentViewers.Length; i++)
                                 {
-                                    try
+                                    var session = currentViewers[i];
+                                    if (session.IsConnected)
                                     {
-                                        var m = _videoMqtt;
-                                        if (m != null && m.IsConnected)
-                                        {
-                                            m.PublishBinary("imshare/frame/" + cleanCode, frame);
-                                        }
+                                        session.EnqueueVideoFrame(frame);
                                     }
-                                    catch { }
-                                    finally { _isRelayPublishing = false; }
-                                });
+                                    else
+                                    {
+                                        lock (_viewersLock)
+                                        {
+                                            _viewers.Remove(session);
+                                        }
+                                        session.Close();
+                                    }
+                                }
+
+                                var vMqtt = _videoMqtt;
+                                if (currentViewers.Length == 0 && !_isRelayPublishing && vMqtt != null && vMqtt.IsConnected && (nowMs - lastRelayPublishMs >= 66))
+                                {
+                                    lastRelayPublishMs = nowMs;
+                                    byte[] relayFrame = frame;
+                                    if (relayFrame.Length >= 150 * 1024)
+                                    {
+                                        byte[] adapted = WindowCaptureHelper.EncodeAdaptiveRelayFrame(jpegEncoder, 1280, 58L);
+                                        if (adapted != null && adapted.Length > 0) relayFrame = adapted;
+                                    }
+                                    if (relayFrame != null && relayFrame.Length > 0 && relayFrame.Length < 250 * 1024)
+                                    {
+                                        _isRelayPublishing = true;
+                                        string cleanCode = Regex.Replace(HostCode ?? "stream", @"[^a-zA-Z0-9_-]", "").ToLowerInvariant();
+                                        byte[] frameToPub = relayFrame;
+                                        ThreadPool.QueueUserWorkItem(delegate
+                                        {
+                                            try
+                                            {
+                                                var m = _videoMqtt;
+                                                if (m != null && m.IsConnected)
+                                                {
+                                                    m.PublishBinary("imshare/frame/" + cleanCode, frameToPub);
+                                                }
+                                            }
+                                            catch { }
+                                            finally { _isRelayPublishing = false; }
+                                        });
+                                    }
+                                }
+
+                                if (FrameBroadcasted != null)
+                                {
+                                    try { FrameBroadcasted(frame.Length, ViewerCount); } catch { }
+                                }
                             }
                         }
+                        catch { }
 
-                        if (FrameBroadcasted != null)
-                        {
-                            try { FrameBroadcasted(frame.Length, ViewerCount); } catch { }
-                        }
+                        sw.Stop();
+                        int sleepMs = frameIntervalMs - (int)sw.ElapsedMilliseconds;
+                        if (sleepMs > 0) Thread.Sleep(sleepMs);
                     }
                 }
-                catch { }
-
-                sw.Stop();
-                int sleepMs = frameIntervalMs - (int)sw.ElapsedMilliseconds;
-                if (sleepMs > 0) Thread.Sleep(sleepMs);
+                finally
+                {
+                    try { if (encParams.Param[0] != null) encParams.Param[0].Dispose(); } catch { }
+                }
             }
         }
 
@@ -5260,6 +5764,7 @@ namespace iMShare
             _isRunning = false;
             TryRemoveUpnpPortMapping(Port);
 
+            if (_beaconUdp != null) { try { _beaconUdp.Close(); } catch { } _beaconUdp = null; }
             if (_signalHeartbeatTimer != null) { try { _signalHeartbeatTimer.Dispose(); } catch { } _signalHeartbeatTimer = null; }
 
             if (_captureThread != null)
@@ -5298,6 +5803,7 @@ namespace iMShare
                 _listener = null;
             }
 
+            WindowCaptureHelper.ReleaseBuffers();
             ReleaseAllInputs();
             if (StatusChanged != null) StatusChanged("Offline");
         }
@@ -5328,14 +5834,37 @@ namespace iMShare
             }
         }
 
+        private static bool IsVirtualOrTunnelAdapter(NetworkInterface ni)
+        {
+            if (ni == null) return true;
+            if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+            {
+                return true;
+            }
+            string desc = ((ni.Description ?? "") + " " + (ni.Name ?? "")).ToLowerInvariant();
+            return desc.Contains("virtual") || desc.Contains("hyper-v") || desc.Contains("vethernet") ||
+                   desc.Contains("wsl") || desc.Contains("vmware") || desc.Contains("virtualbox") ||
+                   desc.Contains("docker") || desc.Contains("tap-") || desc.Contains("loopback") ||
+                   desc.Contains("pseudo");
+        }
+
         public static string GetLocalIps()
         {
+            lock (_ipCacheLock)
+            {
+                if (!string.IsNullOrEmpty(_cachedLocalIps) && (DateTime.UtcNow - _localIpsCacheTime).TotalSeconds < 30)
+                {
+                    return _cachedLocalIps;
+                }
+            }
+
             var list = new List<string>();
             try
             {
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    if (ni.OperationalStatus == OperationalStatus.Up && ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                    if (ni.OperationalStatus == OperationalStatus.Up && !IsVirtualOrTunnelAdapter(ni))
                     {
                         var ipProps = ni.GetIPProperties();
                         foreach (var addr in ipProps.UnicastAddresses)
@@ -5343,7 +5872,7 @@ namespace iMShare
                             if (addr.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(addr.Address))
                             {
                                 string ipStr = addr.Address.ToString();
-                                if (!list.Contains(ipStr)) list.Add(ipStr);
+                                if (!ipStr.StartsWith("169.254.") && !list.Contains(ipStr)) list.Add(ipStr);
                             }
                         }
                     }
@@ -5351,35 +5880,72 @@ namespace iMShare
             }
             catch { }
 
-            try
+            if (list.Count == 0)
             {
-                foreach (var ip in Dns.GetHostAddresses(Dns.GetHostName()))
+                try
                 {
-                    if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                    foreach (var ip in Dns.GetHostAddresses(Dns.GetHostName()))
                     {
-                        string ipStr = ip.ToString();
-                        if (!list.Contains(ipStr)) list.Add(ipStr);
+                        if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                        {
+                            string ipStr = ip.ToString();
+                            if (!ipStr.StartsWith("169.254.") && !list.Contains(ipStr)) list.Add(ipStr);
+                        }
                     }
                 }
+                catch { }
             }
-            catch { }
 
-            return string.Join(";", list.ToArray());
+            string joined = string.Join(";", list.ToArray());
+            lock (_ipCacheLock)
+            {
+                _cachedLocalIps = joined;
+                _localIpsCacheTime = DateTime.UtcNow;
+            }
+            return joined;
         }
 
         public static string GetPublicIp()
         {
-            try
+            lock (_ipCacheLock)
             {
-                var req = (HttpWebRequest)WebRequest.Create("https://api.ipify.org");
-                req.Timeout = 3000;
-                using (var resp = (HttpWebResponse)req.GetResponse())
-                using (var sr = new StreamReader(resp.GetResponseStream()))
+                if (!string.IsNullOrEmpty(_cachedPublicIp) && (DateTime.UtcNow - _publicIpCacheTime).TotalMinutes < 10)
                 {
-                    return sr.ReadToEnd().Trim();
+                    return _cachedPublicIp;
                 }
             }
-            catch { }
+
+            string[] endpoints = new string[]
+            {
+                "https://api.ipify.org",
+                "https://icanhazip.com",
+                "https://checkip.amazonaws.com"
+            };
+            foreach (string url in endpoints)
+            {
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(url);
+                    req.UserAgent = "iMShare";
+                    req.Timeout = 2500;
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream()))
+                    {
+                        string ipStr = sr.ReadToEnd().Trim();
+                        IPAddress parsed;
+                        if (IPAddress.TryParse(ipStr, out parsed))
+                        {
+                            lock (_ipCacheLock)
+                            {
+                                _cachedPublicIp = ipStr;
+                                _publicIpCacheTime = DateTime.UtcNow;
+                            }
+                            return ipStr;
+                        }
+                    }
+                }
+                catch { }
+            }
             return "";
         }
 
@@ -5422,12 +5988,22 @@ namespace iMShare
         private readonly object _stateLock = new object();
         private FastMqttClient _ctrlMqtt;
         private FastMqttClient _videoMqtt;
-        private long _lastDirectFrameTick = 0;
-        private long _lastMouseMoveTick = 0;
+        private long _lastDirectFrameMs = 0;
+        private long _lastMouseMoveMs = 0;
         private double _lastNormX = -1;
         private double _lastNormY = -1;
         private byte[] _latestRelayBytes = null;
         private int _relayProcessPending = 0;
+        private UdpClient _beaconUdp;
+        private int _reverseListenPort = 0;
+        private readonly HashSet<string> _inFlightIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private byte[] _recvFrameBuf = new byte[256 * 1024];
+        private readonly object _inputQueueLock = new object();
+        private readonly Queue<byte[]> _inputQueue = new Queue<byte[]>();
+        private byte[] _pendingMouseMoveInput = null;
+        private AutoResetEvent _inputSignal = null;
+        private Thread _inputThread = null;
+        private volatile bool _inputRunning = false;
 
         public StreamHost LocalHost { get; set; }
         public bool IsConnected { get { return _isConnected; } }
@@ -5468,6 +6044,7 @@ namespace iMShare
                     _reverseListener = new TcpListener(IPAddress.Any, p);
                     _reverseListener.Start();
                     localListenPort = p;
+                    _reverseListenPort = p;
                     break;
                 }
                 catch { _reverseListener = null; }
@@ -5477,6 +6054,8 @@ namespace iMShare
                 StreamHost.TryAddUpnpPortMapping(localListenPort);
                 ThreadPool.QueueUserWorkItem(delegate { AcceptReverseLoop(_reverseListener); });
             }
+
+            StartInputThread();
 
             _ctrlMqtt = new FastMqttClient();
             _ctrlMqtt.OnMessage += delegate(string topic, string message)
@@ -5555,6 +6134,7 @@ namespace iMShare
             {
                 using (var udp = new UdpClient())
                 {
+                    _beaconUdp = udp;
                     udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                     udp.Client.Bind(new IPEndPoint(IPAddress.Any, 9998));
                     while (_isConnecting && !_isConnected)
@@ -5571,6 +6151,10 @@ namespace iMShare
                 }
             }
             catch { }
+            finally
+            {
+                _beaconUdp = null;
+            }
         }
 
         private void OnHostSignalingReceived(string signalingData)
@@ -5607,7 +6191,7 @@ namespace iMShare
                         IPAddress dummy;
                         if (IPAddress.TryParse(p, out dummy))
                         {
-                            if (!candidateIps.Contains(p) && !IPAddress.IsLoopback(dummy) && !myLocalIps.Contains(p))
+                            if (!candidateIps.Contains(p) && !IPAddress.IsLoopback(dummy) && !myLocalIps.Contains(p) && !p.StartsWith("169.254."))
                             {
                                 candidateIps.Add(p);
                             }
@@ -5615,29 +6199,32 @@ namespace iMShare
                     }
                 }
 
-                string gw = StreamHost.GetDefaultGateway();
-                if (!string.IsNullOrEmpty(gw) && !myLocalIps.Contains(gw) && !candidateIps.Contains(gw))
-                {
-                    candidateIps.Add(gw);
-                }
-
                 foreach (string ip in candidateIps)
                 {
                     string targetIp = ip;
                     int targetPort = port;
+                    string epKey = targetIp + ":" + targetPort;
+                    lock (_inFlightIps)
+                    {
+                        if (_inFlightIps.Contains(epKey)) continue;
+                        _inFlightIps.Add(epKey);
+                    }
                     ThreadPool.QueueUserWorkItem(delegate
                     {
-                        if (!_isConnecting || _isConnected) return;
                         try
                         {
+                            if (!_isConnecting || _isConnected) return;
                             var testClient = new TcpClient();
                             var ar = testClient.BeginConnect(targetIp, targetPort, null, null);
-                            if (ar.AsyncWaitHandle.WaitOne(3000) && testClient.Connected)
+                            if (ar.AsyncWaitHandle.WaitOne(2600) && testClient.Connected)
                             {
                                 testClient.EndConnect(ar);
                                 testClient.NoDelay = true;
-                                testClient.SendBufferSize = 64 * 1024;
-                                testClient.ReceiveBufferSize = 64 * 1024;
+                                testClient.SendTimeout = 4000;
+                                testClient.ReceiveTimeout = 0;
+                                testClient.SendBufferSize = 512 * 1024;
+                                testClient.ReceiveBufferSize = 512 * 1024;
+                                try { testClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
                                 lock (_stateLock)
                                 {
                                     if (_client == null || !_client.Connected)
@@ -5664,6 +6251,10 @@ namespace iMShare
                             }
                         }
                         catch { }
+                        finally
+                        {
+                            lock (_inFlightIps) { _inFlightIps.Remove(epKey); }
+                        }
                     });
                 }
             }
@@ -5676,7 +6267,7 @@ namespace iMShare
         private void OnRelayFrameReceived(byte[] frameBytes)
         {
             if (frameBytes == null || frameBytes.Length == 0) return;
-            if (_client != null && _client.Connected && (Environment.TickCount - _lastDirectFrameTick < 2500))
+            if (_client != null && _client.Connected && (AppLogger.GetMonotonicMs() - _lastDirectFrameMs < 2500))
             {
                 return; // Prefer direct socket if actively receiving frames
             }
@@ -5747,8 +6338,11 @@ namespace iMShare
                 {
                     var client = listener.AcceptTcpClient();
                     client.NoDelay = true;
-                    client.SendBufferSize = 64 * 1024;
-                    client.ReceiveBufferSize = 64 * 1024;
+                    client.SendTimeout = 4000;
+                    client.ReceiveTimeout = 0;
+                    client.SendBufferSize = 512 * 1024;
+                    client.ReceiveBufferSize = 512 * 1024;
+                    try { client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
                     lock (_stateLock)
                     {
                         if (_client == null || !_client.Connected)
@@ -5798,19 +6392,23 @@ namespace iMShare
                     byte packetType = headerBuf[0];
                     int frameSize = BitConverter.ToInt32(headerBuf, 1);
                     if (frameSize < 0 || frameSize > 15 * 1024 * 1024) continue;
+                    if (packetType == 0x00 && frameSize == 0) continue;
 
-                    byte[] frameBuf = new byte[frameSize];
+                    if (_recvFrameBuf.Length < frameSize)
+                    {
+                        _recvFrameBuf = new byte[Math.Max(frameSize, _recvFrameBuf.Length * 2)];
+                    }
                     r = 0;
                     while (r < frameSize)
                     {
-                        int read = netStream.Read(frameBuf, r, frameSize - r);
+                        int read = netStream.Read(_recvFrameBuf, r, frameSize - r);
                         if (read <= 0) { Disconnect(); return; }
                         r += read;
                     }
 
                     if (packetType == 0x01)
                     {
-                        _lastDirectFrameTick = Environment.TickCount;
+                        _lastDirectFrameMs = AppLogger.GetMonotonicMs();
                         _frameCount++;
                         _totalBytesReceived += frameSize;
 
@@ -5827,7 +6425,7 @@ namespace iMShare
 
                         try
                         {
-                            using (var ms = new MemoryStream(frameBuf, false))
+                            using (var ms = new MemoryStream(_recvFrameBuf, 0, frameSize, false))
                             {
                                 var bi = new BitmapImage();
                                 bi.BeginInit();
@@ -5846,11 +6444,11 @@ namespace iMShare
                     }
                     else if (packetType == 0x03)
                     {
-                        if (frameBuf != null && frameBuf.Length >= 3)
+                        if (frameSize >= 3)
                         {
-                            CanSendMouse = frameBuf[0] == 1;
-                            CanSendKeyboard = frameBuf[1] == 1;
-                            CanSendGamepad = frameBuf[2] == 1;
+                            CanSendMouse = _recvFrameBuf[0] == 1;
+                            CanSendKeyboard = _recvFrameBuf[1] == 1;
+                            CanSendGamepad = _recvFrameBuf[2] == 1;
                             if (PermissionsUpdated != null)
                             {
                                 try { PermissionsUpdated(CanSendMouse, CanSendKeyboard, CanSendGamepad); } catch { }
@@ -5920,7 +6518,74 @@ namespace iMShare
             catch { }
         }
 
-        public void SendInputEvent(byte[] payload)
+        private void StartInputThread()
+        {
+            StopInputThread();
+            _inputRunning = true;
+            _inputSignal = new AutoResetEvent(false);
+            _inputThread = new Thread(InputSendLoop) { IsBackground = true };
+            _inputThread.Start();
+        }
+
+        private void StopInputThread()
+        {
+            _inputRunning = false;
+            var sig = _inputSignal;
+            if (sig != null)
+            {
+                try { sig.Set(); } catch { }
+            }
+            lock (_inputQueueLock)
+            {
+                _inputQueue.Clear();
+                _pendingMouseMoveInput = null;
+            }
+            var t = _inputThread;
+            _inputThread = null;
+            if (t != null && t.IsAlive && t != Thread.CurrentThread)
+            {
+                try { t.Join(200); } catch { }
+            }
+            if (sig != null)
+            {
+                _inputSignal = null;
+                try { sig.Dispose(); } catch { }
+            }
+        }
+
+        private void InputSendLoop()
+        {
+            while (_inputRunning)
+            {
+                var sig = _inputSignal;
+                if (sig != null)
+                {
+                    try { sig.WaitOne(500); } catch { break; }
+                }
+                if (!_inputRunning) break;
+
+                while (_inputRunning)
+                {
+                    byte[] payload = null;
+                    lock (_inputQueueLock)
+                    {
+                        if (_inputQueue.Count > 0)
+                        {
+                            payload = _inputQueue.Dequeue();
+                        }
+                        else if (_pendingMouseMoveInput != null)
+                        {
+                            payload = _pendingMouseMoveInput;
+                            _pendingMouseMoveInput = null;
+                        }
+                    }
+                    if (payload == null) break;
+                    DispatchInputPacket(payload);
+                }
+            }
+        }
+
+        private void DispatchInputPacket(byte[] payload)
         {
             if (!_isConnected || payload == null || payload.Length == 0) return;
             try
@@ -5936,7 +6601,6 @@ namespace iMShare
 
                         var stream = _client.GetStream();
                         stream.Write(packet, 0, packet.Length);
-                        stream.Flush();
                         return;
                     }
                 }
@@ -5950,15 +6614,37 @@ namespace iMShare
             catch { }
         }
 
+        public void SendInputEvent(byte[] payload)
+        {
+            if (!_isConnected || payload == null || payload.Length == 0) return;
+            lock (_inputQueueLock)
+            {
+                if (payload[0] == 0x01)
+                {
+                    _pendingMouseMoveInput = payload;
+                }
+                else
+                {
+                    if (_inputQueue.Count > 256) _inputQueue.Dequeue();
+                    _inputQueue.Enqueue(payload);
+                }
+            }
+            var sig = _inputSignal;
+            if (sig != null)
+            {
+                try { sig.Set(); } catch { }
+            }
+        }
+
         public void SendMouseMove(double normX, double normY)
         {
             if (!CanSendMouse) return;
-            long now = Environment.TickCount;
-            if (now - _lastMouseMoveTick < 16 && Math.Abs(normX - _lastNormX) < 0.001 && Math.Abs(normY - _lastNormY) < 0.001)
+            long now = AppLogger.GetMonotonicMs();
+            if (now - _lastMouseMoveMs < 16 && Math.Abs(normX - _lastNormX) < 0.001 && Math.Abs(normY - _lastNormY) < 0.001)
             {
                 return;
             }
-            _lastMouseMoveTick = now;
+            _lastMouseMoveMs = now;
             _lastNormX = normX;
             _lastNormY = normY;
 
@@ -6081,6 +6767,22 @@ namespace iMShare
             CanSendMouse = false;
             CanSendKeyboard = false;
             CanSendGamepad = false;
+
+            StopInputThread();
+
+            if (_reverseListenPort > 0)
+            {
+                StreamHost.TryRemoveUpnpPortMapping(_reverseListenPort);
+                _reverseListenPort = 0;
+            }
+
+            if (_beaconUdp != null)
+            {
+                try { _beaconUdp.Close(); } catch { }
+                _beaconUdp = null;
+            }
+
+            lock (_inFlightIps) { _inFlightIps.Clear(); }
 
             if (_reverseListener != null)
             {
@@ -6739,8 +7441,17 @@ namespace iMShare
         private TextBlock _lblQueueHeader;
         private QueueItemModel _currentActiveUploadItem = null;
         private readonly List<string> _activeUploadPaths = new List<string>();
+        private readonly List<string> _originalActiveUploadPaths = new List<string>();
         private int _uploadSessionId = 0;
         private TextBlock _lblUploadFileName;
+        private Button _btnCompressToggle;
+        private Button _btnCopyUploadCode;
+        private volatile bool _isCompressingUpload = false;
+        private volatile bool _compressRequestedMidUpload = false;
+        private long _lastUploadUiTickMs = 0;
+        private long _lastDownloadUiTickMs = 0;
+        private string _activeDownloadRelay = "";
+        private string _lastDownloadCode = null;
         private TextBlock _lblUploadFileSize;
         private TextBox _txtUploadPath;
         private Button _btnClearUpload;
@@ -7533,18 +8244,64 @@ namespace iMShare
             topActionBar.Children.Add(spTopLeft);
             Grid.SetColumn(spTopLeft, 0);
 
+            StackPanel spUploadActions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            _btnCompressToggle = new Button
+            {
+                Content = "Compress: OFF",
+                Height = 30,
+                Padding = new Thickness(11, 0, 11, 0),
+                Margin = new Thickness(0, 0, 6, 0),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                ToolTip = "Optional zip compression before upload (toggleable anytime)"
+            };
+            _btnCompressToggle.Click += (s, e) => OnCompressToggleClick();
+            UpdateCompressToggleVisual();
+            spUploadActions.Children.Add(_btnCompressToggle);
+
+            StackPanel spCopyQuick = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            spCopyQuick.Children.Add(UIStyles.CreateCopyIcon(Brushes.White, 12));
+            spCopyQuick.Children.Add(new TextBlock
+            {
+                Text = "Code",
+                Margin = new Thickness(5, 0, 0, 0),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            _btnCopyUploadCode = new Button
+            {
+                Content = spCopyQuick,
+                Height = 30,
+                Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = "Copy upload secret code",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(30, 0, 229, 255), Color.FromArgb(90, 0, 229, 255), Color.FromArgb(130, 0, 229, 255), Colors.White, 15)
+            };
+            _btnCopyUploadCode.Click += (s, e) => CopyUploadCodeQuick();
+            UIStyles.AttachHoverGlow(_btnCopyUploadCode, Color.FromRgb(0, 229, 255), 8, 18, 0.4, 0.9);
+            spUploadActions.Children.Add(_btnCopyUploadCode);
+
             _btnClearUpload = new Button
             {
                 Content = UIStyles.CreateClearIcon(Brushes.White, 14),
-                Width = 32,
-                Height = 32,
+                Width = 30,
+                Height = 30,
                 ToolTip = "Clear Upload",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(25, 255, 255, 255), Color.FromArgb(140, 230, 70, 70), Color.FromArgb(180, 230, 70, 70), Colors.White, 16)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(25, 255, 255, 255), Color.FromArgb(140, 230, 70, 70), Color.FromArgb(180, 230, 70, 70), Colors.White, 15)
             };
             _btnClearUpload.Click += (s, e) => ClearUpload();
             UIStyles.AttachHoverGlow(_btnClearUpload, Color.FromRgb(239, 68, 68), 8, 20, 0.4, 0.9);
-            topActionBar.Children.Add(_btnClearUpload);
-            Grid.SetColumn(_btnClearUpload, 1);
+            spUploadActions.Children.Add(_btnClearUpload);
+            topActionBar.Children.Add(spUploadActions);
+            Grid.SetColumn(spUploadActions, 1);
+            UpdateStatusPillTooltip();
 
             uploadMainGrid.Children.Add(topActionBar);
             Grid.SetRow(topActionBar, 0);
@@ -10242,6 +10999,32 @@ namespace iMShare
                 return;
             }
 
+            if (_currentMode == "upload" && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control && e.Key == Key.V)
+            {
+                if (!(Keyboard.FocusedElement is TextBoxBase) && !(Keyboard.FocusedElement is PasswordBox))
+                {
+                    try
+                    {
+                        if (Clipboard.ContainsFileDropList())
+                        {
+                            var drop = Clipboard.GetFileDropList();
+                            var pasted = new List<string>();
+                            foreach (string p in drop)
+                            {
+                                if (!string.IsNullOrEmpty(p)) pasted.Add(p);
+                            }
+                            if (pasted.Count > 0)
+                            {
+                                AddPathsToUploadQueue(pasted);
+                                e.Handled = true;
+                                return;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
             if (e.Key == Key.F11 && _currentMode == "stream")
             {
                 ToggleFullscreenStream();
@@ -11179,6 +11962,8 @@ namespace iMShare
             var paths = current.FilePath.Contains("||") ? current.FilePath.Split(new[] { "||" }, StringSplitOptions.RemoveEmptyEntries).ToList() : new List<string> { current.FilePath };
             _activeUploadPaths.Clear();
             _activeUploadPaths.AddRange(paths);
+            _originalActiveUploadPaths.Clear();
+            _originalActiveUploadPaths.AddRange(paths);
 
             string code = _settingsService.Settings.code ?? SettingsService.GenerateDefaultCode();
 
@@ -11192,7 +11977,338 @@ namespace iMShare
             };
             _settingsService.SaveSettings();
 
-            StartUploadWorker(paths, code);
+            StartUploadWithCompressionPipeline(paths, code, false);
+        }
+
+        private void CopyUploadCodeQuick()
+        {
+            try
+            {
+                Clipboard.SetText(_settingsService.Settings.code ?? "");
+                SetUploadStatus("Code copied to clipboard!", Color.FromRgb(74, 222, 128));
+            }
+            catch { }
+        }
+
+        private void UpdateCompressToggleVisual()
+        {
+            if (_btnCompressToggle == null) return;
+            bool enabled = _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.compress_before_upload;
+            _btnCompressToggle.Content = enabled ? "Compress: ON" : "Compress: OFF";
+            if (enabled)
+            {
+                _btnCompressToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(75, 168, 85, 247), Color.FromArgb(130, 168, 85, 247), Color.FromArgb(170, 168, 85, 247), Colors.White, 15);
+                UIStyles.AttachHoverGlow(_btnCompressToggle, Color.FromRgb(168, 85, 247), 8, 18, 0.45, 0.9);
+            }
+            else
+            {
+                _btnCompressToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(25, 255, 255, 255), Color.FromArgb(60, 255, 255, 255), Color.FromArgb(90, 255, 255, 255), Color.FromRgb(200, 210, 225), 15);
+                UIStyles.AttachHoverGlow(_btnCompressToggle, Color.FromRgb(140, 155, 180), 4, 14, 0.25, 0.7);
+            }
+        }
+
+        private void UpdateStatusPillTooltip()
+        {
+            if (_statusPillBorder == null) return;
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(delegate { UpdateStatusPillTooltip(); })); } catch { }
+                return;
+            }
+            string ver = CrocInstallerService.NormalizeVersion(CrocInstallerService.GetInstalledCrocVersion());
+            string relay = !string.IsNullOrEmpty(_activeUploadRelay) ? _activeUploadRelay : _activeDownloadRelay;
+            var sb = new StringBuilder();
+            sb.Append("Engine: croc v").Append(string.IsNullOrEmpty(ver) ? "?" : ver);
+            if (!string.IsNullOrEmpty(relay))
+            {
+                long rtt = CrocProcessManager.GetRelayRttMs(relay);
+                sb.Append(" | Relay: ").Append(relay);
+                if (rtt >= 0) sb.Append(" (").Append(rtt).Append(" ms)");
+            }
+            _statusPillBorder.ToolTip = sb.ToString();
+        }
+
+        private void OnCompressToggleClick()
+        {
+            if (_settingsService == null || _settingsService.Settings == null) return;
+            bool targetOn = !_settingsService.Settings.compress_before_upload;
+            _settingsService.Settings.compress_before_upload = targetOn;
+            _settingsService.SaveSettings();
+            UpdateCompressToggleVisual();
+
+            if (!_isUploadWorking) return;
+
+            string code = !string.IsNullOrEmpty(_activeUploadCode)
+                ? _activeUploadCode
+                : (_settingsService.Settings.code ?? SettingsService.GenerateDefaultCode());
+
+            if (_isCompressingUpload && !targetOn)
+            {
+                Interlocked.Increment(ref _uploadSessionId);
+                _isCompressingUpload = false;
+                _compressRequestedMidUpload = false;
+                var rawCopy = new List<string>(_originalActiveUploadPaths);
+                _activeUploadPaths.Clear();
+                _activeUploadPaths.AddRange(rawCopy);
+                RestoreUploadItemMetadata(rawCopy);
+                SetUploadStatus("Compression skipped — uploading raw...", Color.FromRgb(156, 106, 222));
+                StartUploadWorker(rawCopy, code, true);
+                return;
+            }
+
+            if (!_isCompressingUpload && _originalActiveUploadPaths.Count > 0)
+            {
+                if (_uploadTransferActive)
+                {
+                    string promptMsg = targetOn
+                        ? "A peer is currently downloading this transfer.\n\nCancel active transfer, compress now, and re-upload automatically?\n(The receiver will be prompted to retry after compression completes.)"
+                        : "A peer is currently downloading compressed data.\n\nCancel active transfer and re-upload original uncompressed files?\n(The receiver will be prompted to retry.)";
+                    var res = MessageBox.Show(promptMsg, "Change Compression Mid-Upload?", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                    if (res != MessageBoxResult.Yes)
+                    {
+                        _settingsService.Settings.compress_before_upload = !targetOn;
+                        _settingsService.SaveSettings();
+                        UpdateCompressToggleVisual();
+                        return;
+                    }
+                    _compressRequestedMidUpload = true;
+                    if (_uploadSignalService != null)
+                    {
+                        _uploadSignalService.SendSignalAsync(new TransferSignalMessage
+                        {
+                            type = targetOn ? "compressing_reupload" : "reupload_compressed",
+                            role = "sender",
+                            crocVersion = CrocInstallerService.GetInstalledCrocVersion()
+                        });
+                    }
+                }
+
+                Interlocked.Increment(ref _uploadSessionId);
+                _uploadTransferActive = false;
+                lock (_processLock)
+                {
+                    if (_activeUploadProcess != null && !_activeUploadProcess.HasExited)
+                    {
+                        try { _activeUploadProcess.Kill(); } catch { }
+                        _activeUploadProcess = null;
+                    }
+                }
+
+                var rawCopy = new List<string>(_originalActiveUploadPaths);
+                _activeUploadPaths.Clear();
+                _activeUploadPaths.AddRange(rawCopy);
+
+                if (targetOn)
+                {
+                    StartUploadWithCompressionPipeline(rawCopy, code, false);
+                }
+                else
+                {
+                    RestoreUploadItemMetadata(rawCopy);
+                    SetUploadStatus("Compression disabled — re-uploading...", Color.FromRgb(156, 106, 222));
+                    StartUploadWorker(rawCopy, code, true);
+                }
+            }
+        }
+
+        private void RestoreUploadItemMetadata(List<string> rawPaths)
+        {
+            if (rawPaths == null || rawPaths.Count == 0) return;
+            long totalSz = 0;
+            for (int i = 0; i < rawPaths.Count; i++)
+            {
+                string p = rawPaths[i];
+                if (Directory.Exists(p)) totalSz += SettingsService.GetFolderSize(p);
+                else if (File.Exists(p)) totalSz += new FileInfo(p).Length;
+            }
+            string dispName = rawPaths.Count == 1 ? Path.GetFileName(rawPaths[0].TrimEnd('\\', '/')) : (rawPaths.Count + " items");
+            if (_lblUploadFileName != null) _lblUploadFileName.Text = dispName;
+            if (_lblUploadFileSize != null) _lblUploadFileSize.Text = "(" + SettingsService.FormatFileSize(totalSz) + ")";
+        }
+
+        private void StartUploadWithCompressionPipeline(List<string> rawPaths, string code, bool skipCompression)
+        {
+            if (skipCompression || _settingsService == null || _settingsService.Settings == null || !_settingsService.Settings.compress_before_upload)
+            {
+                StartUploadWorker(rawPaths, code, true);
+                return;
+            }
+
+            int mySessionId = Interlocked.Increment(ref _uploadSessionId);
+            _isUploadCancelled = false;
+            _uploadTransferActive = false;
+            _isCompressingUpload = true;
+            _activeUploadCode = code;
+
+            if (_uploadSignalService != null && !string.IsNullOrEmpty(code))
+            {
+                _uploadSignalService.ConnectRoom(code);
+            }
+
+            SetUploadProgress(0);
+            if (_lblUploadSpeed != null) _lblUploadSpeed.Text = "";
+            if (_lblUploadETA != null) _lblUploadETA.Text = "";
+            SetUploadStatus("Compressing... 0%", Color.FromRgb(168, 85, 247));
+            if (!_dotTimer.IsEnabled) _dotTimer.Start();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CompressPathsWithProgress(rawPaths, code, mySessionId);
+            });
+        }
+
+        private void CompressPathsWithProgress(List<string> rawPaths, string code, int mySessionId)
+        {
+            string zipPath = null;
+            try
+            {
+                var filesToPack = new List<KeyValuePair<string, string>>();
+                var usedEntryNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                long totalBytes = 0;
+
+                for (int i = 0; i < rawPaths.Count; i++)
+                {
+                    string root = rawPaths[i];
+                    if (string.IsNullOrEmpty(root)) continue;
+                    if (File.Exists(root))
+                    {
+                        string entryName = Path.GetFileName(root);
+                        int dup = 1;
+                        while (!usedEntryNames.Add(entryName))
+                        {
+                            entryName = Path.GetFileNameWithoutExtension(root) + "_" + (dup++) + Path.GetExtension(root);
+                        }
+                        filesToPack.Add(new KeyValuePair<string, string>(root, entryName));
+                        totalBytes += new FileInfo(root).Length;
+                    }
+                    else if (Directory.Exists(root))
+                    {
+                        string dirClean = root.TrimEnd('\\', '/');
+                        string rootFolder = Path.GetFileName(dirClean);
+                        if (string.IsNullOrEmpty(rootFolder)) rootFolder = "folder";
+                        string[] dirFiles = Directory.GetFiles(dirClean, "*", SearchOption.AllDirectories);
+                        for (int j = 0; j < dirFiles.Length; j++)
+                        {
+                            string fp = dirFiles[j];
+                            string rel = fp.Substring(dirClean.Length).TrimStart('\\', '/').Replace('\\', '/');
+                            string entryName = rawPaths.Count == 1 ? rel : (rootFolder + "/" + rel);
+                            if (usedEntryNames.Add(entryName))
+                            {
+                                filesToPack.Add(new KeyValuePair<string, string>(fp, entryName));
+                                totalBytes += new FileInfo(fp).Length;
+                            }
+                        }
+                    }
+                }
+
+                if (filesToPack.Count == 0 || _isUploadCancelled || mySessionId != _uploadSessionId)
+                {
+                    return;
+                }
+
+                string baseName = rawPaths.Count == 1
+                    ? Path.GetFileNameWithoutExtension(rawPaths[0].TrimEnd('\\', '/'))
+                    : ("iMShare_Batch_" + rawPaths.Count + "items");
+                if (string.IsNullOrEmpty(baseName)) baseName = "archive";
+                zipPath = Path.Combine(Path.GetTempPath(), "imshare_" + baseName + "_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".zip");
+                lock (_tempFilesToDelete) { _tempFilesToDelete.Add(zipPath); }
+
+                long safeTotal = totalBytes > 0 ? totalBytes : 1;
+                long processedBytes = 0;
+                byte[] buffer = new byte[65536];
+                long lastTick = 0;
+
+                using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+                {
+                    for (int i = 0; i < filesToPack.Count; i++)
+                    {
+                        if (_isUploadCancelled || mySessionId != _uploadSessionId) break;
+                        var item = filesToPack[i];
+                        var entry = archive.CreateEntry(item.Value, CompressionLevel.Optimal);
+                        using (var src = new FileStream(item.Key, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
+                        using (var dst = entry.Open())
+                        {
+                            int read;
+                            while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                if (_isUploadCancelled || mySessionId != _uploadSessionId) break;
+                                dst.Write(buffer, 0, read);
+                                processedBytes += read;
+                                long now = AppLogger.GetMonotonicMs();
+                                if (now - lastTick >= 66)
+                                {
+                                    lastTick = now;
+                                    int pct = (int)Math.Min(99, (processedBytes * 100L) / safeTotal);
+                                    string sizeRatio = SettingsService.FormatFileSize(processedBytes) + " / " + SettingsService.FormatFileSize(totalBytes);
+                                    Dispatcher.BeginInvoke(new Action(delegate
+                                    {
+                                        if (mySessionId != _uploadSessionId || _isUploadCancelled) return;
+                                        SetUploadProgress(pct);
+                                        if (_lblUploadSpeed != null) _lblUploadSpeed.Text = sizeRatio;
+                                        SetUploadStatus("Compressing... " + pct + "%", Color.FromRgb(168, 85, 247));
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (_isUploadCancelled || mySessionId != _uploadSessionId)
+                {
+                    try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                    return;
+                }
+
+                long zippedBytes = new FileInfo(zipPath).Length;
+                string zippedName = Path.GetFileName(zipPath);
+                string zippedSizeText = "(" + SettingsService.FormatFileSize(zippedBytes) + ")";
+                bool notifyPeer = _compressRequestedMidUpload;
+                _compressRequestedMidUpload = false;
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    try
+                    {
+                        if (mySessionId != _uploadSessionId || _isUploadCancelled) return;
+                        _isCompressingUpload = false;
+                        _activeUploadPaths.Clear();
+                        _activeUploadPaths.Add(zipPath);
+                        if (_lblUploadFileName != null) _lblUploadFileName.Text = zippedName;
+                        if (_lblUploadFileSize != null) _lblUploadFileSize.Text = zippedSizeText;
+                        SetUploadProgress(100);
+                        SetUploadStatus("Compressed (" + SettingsService.FormatFileSize(zippedBytes) + ") — uploading...", Color.FromRgb(74, 222, 128));
+
+                        if (notifyPeer && _uploadSignalService != null)
+                        {
+                            _uploadSignalService.SendSignalAsync(new TransferSignalMessage
+                            {
+                                type = "reupload_compressed",
+                                role = "sender",
+                                crocVersion = CrocInstallerService.GetInstalledCrocVersion()
+                            });
+                        }
+
+                        StartUploadWorker(new List<string> { zipPath }, code, true);
+                    }
+                    catch { }
+                }));
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogException("CompressPathsWithProgress", ex);
+                if (!string.IsNullOrEmpty(zipPath))
+                {
+                    try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                }
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (mySessionId != _uploadSessionId || _isUploadCancelled) return;
+                    _isCompressingUpload = false;
+                    _compressRequestedMidUpload = false;
+                    SetUploadStatus("Compress error — uploading raw...", Color.FromRgb(250, 200, 80));
+                    StartUploadWorker(new List<string>(rawPaths), code, true);
+                }));
+            }
         }
 
         private void OnCrocEngineUpdated(string newVersion)
@@ -11309,8 +12425,39 @@ namespace iMShare
 
         private void OnDownloadSignalReceived(TransferSignalMessage sig)
         {
-            if (sig == null || !_isDownloadWorking || string.IsNullOrEmpty(_activeDownloadCode)) return;
+            if (sig == null) return;
             if (!string.Equals(sig.role, "sender", StringComparison.OrdinalIgnoreCase)) return;
+
+            string targetCode = !string.IsNullOrEmpty(_activeDownloadCode) ? _activeDownloadCode : _lastDownloadCode;
+            if (string.IsNullOrEmpty(targetCode)) return;
+
+            if (sig.type == "compressing_reupload")
+            {
+                SetDownloadStatus("Sender compressing files — waiting to retry...", Color.FromRgb(250, 200, 80));
+                return;
+            }
+            if (sig.type == "reupload_compressed")
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    try
+                    {
+                        var res = MessageBox.Show(
+                            "The sender updated compression for this transfer.\n\nRetry download now?",
+                            "Sender Re-Uploaded Transfer",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Question);
+                        if (res == MessageBoxResult.Yes)
+                        {
+                            StartDownloadWithCode(targetCode, false);
+                        }
+                    }
+                    catch { }
+                }));
+                return;
+            }
+
+            if (!_isDownloadWorking || string.IsNullOrEmpty(_activeDownloadCode)) return;
 
             if (!string.IsNullOrEmpty(sig.crocVersion))
             {
@@ -11350,13 +12497,17 @@ namespace iMShare
             }
         }
 
-        private static string BuildCrocArguments(RelayStrategy strategy, bool isSender, string code, List<string> paths, string targetDownloadDir, bool stripModernFlags)
+        private static string BuildCrocArguments(RelayStrategy strategy, bool isSender, string code, List<string> paths, string targetDownloadDir, bool stripModernFlags, bool disableCrocCompression)
         {
             var sb = new StringBuilder();
             sb.Append("--yes --ignore-stdin --overwrite ");
             if (!stripModernFlags)
             {
                 sb.Append("--no-update-check ");
+                if (isSender && disableCrocCompression)
+                {
+                    sb.Append("--no-compress ");
+                }
             }
 
             if (!isSender && !string.IsNullOrEmpty(targetDownloadDir))
@@ -11364,12 +12515,14 @@ namespace iMShare
                 sb.Append("--out \"" + targetDownloadDir + "\" ");
             }
 
+            bool hasTransfersFlag = false;
             var sendOnlyFlags = new List<string>();
             foreach (var kvp in strategy.Flags)
             {
                 bool isSendFlag = string.Equals(kvp.Key, "--transport", StringComparison.OrdinalIgnoreCase) ||
                                   string.Equals(kvp.Key, "--no-local", StringComparison.OrdinalIgnoreCase) ||
-                                  string.Equals(kvp.Key, "--no-multi", StringComparison.OrdinalIgnoreCase);
+                                  string.Equals(kvp.Key, "--no-multi", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(kvp.Key, "--transfers", StringComparison.OrdinalIgnoreCase);
 
                 if (stripModernFlags && (isSendFlag || string.Equals(kvp.Key, "--internal-dns", StringComparison.OrdinalIgnoreCase)))
                 {
@@ -11379,7 +12532,11 @@ namespace iMShare
                 string formatted = kvp.Value == null ? (kvp.Key + " ") : (kvp.Key + " \"" + kvp.Value + "\" ");
                 if (isSendFlag)
                 {
-                    if (isSender) sendOnlyFlags.Add(formatted);
+                    if (isSender)
+                    {
+                        if (string.Equals(kvp.Key, "--transfers", StringComparison.OrdinalIgnoreCase)) hasTransfersFlag = true;
+                        sendOnlyFlags.Add(formatted);
+                    }
                 }
                 else
                 {
@@ -11391,7 +12548,10 @@ namespace iMShare
             {
                 sb.Append("send ");
                 foreach (var sf in sendOnlyFlags) sb.Append(sf);
-                sb.Append("--zip --hash imohash ");
+                if (!stripModernFlags && !hasTransfersFlag) sb.Append("--transfers 8 ");
+                bool hasDirectory = paths != null && paths.Any(p => Directory.Exists(p));
+                if (hasDirectory) sb.Append("--zip ");
+                sb.Append("--hash imohash ");
                 if (!string.IsNullOrEmpty(code)) sb.Append("--code \"" + code + "\" ");
                 foreach (var p in paths) sb.Append("\"" + p + "\" ");
             }
@@ -11408,7 +12568,7 @@ namespace iMShare
             return Regex.Replace(input, @"\x1B\[[0-9;]*[A-Za-z]", "");
         }
 
-        private void StartUploadWorker(List<string> paths, string code)
+        private void StartUploadWorker(List<string> paths, string code, bool disableCrocCompression = true)
         {
             int mySessionId = Interlocked.Increment(ref _uploadSessionId);
             _isUploadCancelled = false;
@@ -11568,7 +12728,24 @@ namespace iMShare
                                     tOut.Start();
                                     tErr.Start();
 
-                                    proc.WaitForExit();
+                                    while (!proc.WaitForExit(4000))
+                                    {
+                                        if (_isUploadCancelled || mySessionId != _uploadSessionId)
+                                        {
+                                            try { if (!proc.HasExited) proc.Kill(); } catch { }
+                                            break;
+                                        }
+                                        if (!_uploadTransferActive && _uploadSignalService != null)
+                                        {
+                                            _uploadSignalService.SendSignalAsync(new TransferSignalMessage
+                                            {
+                                                type = "hello",
+                                                role = "sender",
+                                                crocVersion = CrocInstallerService.GetCrocVersionForBinary(crocBin),
+                                                relay = _activeUploadRelay ?? ""
+                                            });
+                                        }
+                                    }
                                     tOut.Join(1000);
                                     tErr.Join(1000);
 
@@ -11623,7 +12800,7 @@ namespace iMShare
                                 ? strategy.CrocBinaryOverride
                                 : crocBin;
 
-                            string argsStr = BuildCrocArguments(strategy, true, code, paths, null, stripModern);
+                            string argsStr = BuildCrocArguments(strategy, true, code, paths, null, stripModern, disableCrocCompression);
                             var psi = new ProcessStartInfo
                             {
                                 FileName = exeToRun,
@@ -11636,6 +12813,7 @@ namespace iMShare
                             CrocProcessManager.ApplyProxyEnvironment(psi, strategy.ClearProxyEnv);
 
                             _activeUploadRelay = strategy.RelayAddress ?? "";
+                            UpdateStatusPillTooltip();
                             _senderNudgeRestart = false;
                             if (_uploadSignalService != null)
                             {
@@ -11704,7 +12882,24 @@ namespace iMShare
                                     tOut.Start();
                                     tErr.Start();
 
-                                    proc.WaitForExit();
+                                    while (!proc.WaitForExit(4000))
+                                    {
+                                        if (_isUploadCancelled || mySessionId != _uploadSessionId)
+                                        {
+                                            try { if (!proc.HasExited) proc.Kill(); } catch { }
+                                            break;
+                                        }
+                                        if (!_uploadTransferActive && _uploadSignalService != null)
+                                        {
+                                            _uploadSignalService.SendSignalAsync(new TransferSignalMessage
+                                            {
+                                                type = "hello",
+                                                role = "sender",
+                                                crocVersion = CrocInstallerService.GetCrocVersionForBinary(exeToRun),
+                                                relay = _activeUploadRelay ?? ""
+                                            });
+                                        }
+                                    }
                                     tOut.Join(1000);
                                     tErr.Join(1000);
 
@@ -11814,9 +13009,12 @@ namespace iMShare
 
                             _isUploadWorking = false;
                             _uploadTransferActive = false;
+                            _isCompressingUpload = false;
+                            _compressRequestedMidUpload = false;
                             string succName = _currentActiveUploadItem != null ? _currentActiveUploadItem.DisplayName : "File";
                             _currentActiveUploadItem = null;
                             _activeUploadPaths.Clear();
+                            _originalActiveUploadPaths.Clear();
                             _dotTimer.Stop();
 
                             if (transferSuccess)
@@ -11827,9 +13025,11 @@ namespace iMShare
 
                                 foreach (var p in paths)
                                 {
-                                    if (_tempFilesToDelete.Contains(p))
+                                    bool removeTemp = false;
+                                    lock (_tempFilesToDelete) { removeTemp = _tempFilesToDelete.Contains(p); if (removeTemp) _tempFilesToDelete.Remove(p); }
+                                    if (removeTemp)
                                     {
-                                        try { File.Delete(p); _tempFilesToDelete.Remove(p); } catch { }
+                                        try { File.Delete(p); } catch { }
                                     }
                                 }
                             }
@@ -11861,6 +13061,23 @@ namespace iMShare
         {
             try
             {
+                string trimmedCheck = (line ?? "").Trim();
+                var quickProgM = Regex.Match(trimmedCheck, @"(?:([^\s|]+)\s+)?(\d+)%\s*\|\s*[^|]*\s*\|\s*\(([^)]+)\)(?:\s*\[([^\]]+)\])?(?:\s*(\d+)/(\d+))?");
+                if (!quickProgM.Success)
+                {
+                    quickProgM = Regex.Match(trimmedCheck, @"(\d+)%\s+.*?\(([^)]+)\)");
+                }
+                if (quickProgM.Success && !trimmedCheck.StartsWith("Hashing", StringComparison.OrdinalIgnoreCase))
+                {
+                    int qPct;
+                    int qpIdx = (quickProgM.Groups[2].Success && int.TryParse(quickProgM.Groups[2].Value, out qPct)) ? 2 : 1;
+                    if (int.TryParse(quickProgM.Groups[qpIdx].Value, out qPct) && qPct < 100)
+                    {
+                        long now = AppLogger.GetMonotonicMs();
+                        if (now - _lastUploadUiTickMs < 66) return;
+                        _lastUploadUiTickMs = now;
+                    }
+                }
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     try
@@ -12038,6 +13255,8 @@ namespace iMShare
                 Interlocked.Increment(ref _uploadSessionId);
                 _isUploadCancelled = true;
                 _uploadTransferActive = false;
+                _isCompressingUpload = false;
+                _compressRequestedMidUpload = false;
                 _activeUploadCode = null;
                 lock (_processLock)
                 {
@@ -12048,8 +13267,18 @@ namespace iMShare
                     }
                 }
 
+                lock (_tempFilesToDelete)
+                {
+                    for (int i = 0; i < _tempFilesToDelete.Count; i++)
+                    {
+                        try { if (File.Exists(_tempFilesToDelete[i])) File.Delete(_tempFilesToDelete[i]); } catch { }
+                    }
+                    _tempFilesToDelete.Clear();
+                }
+
                 _currentActiveUploadItem = null;
                 _activeUploadPaths.Clear();
+                _originalActiveUploadPaths.Clear();
 
                 _txtUploadPath.Clear();
                 _lblUploadFileName.Text = "No File Selected";
@@ -12227,6 +13456,7 @@ namespace iMShare
 
                 AppLogger.Log("StartDownload: initiating receive for code: " + code + (isHotRestart ? " (hot-restart)" : ""));
                 _activeDownloadCode = code;
+                _lastDownloadCode = code;
                 _chatService.ConnectRoom(code, "Receiver");
 
                 if (_downloadSignalService != null)
@@ -12445,7 +13675,7 @@ namespace iMShare
                                 ? strategy.CrocBinaryOverride
                                 : crocBin;
 
-                            string argsStr = BuildCrocArguments(strategy, false, code, null, targetDownloadDir, stripModern);
+                            string argsStr = BuildCrocArguments(strategy, false, code, null, targetDownloadDir, stripModern, false);
                             var psi = new ProcessStartInfo
                             {
                                 FileName = exeToRun,
@@ -12459,6 +13689,8 @@ namespace iMShare
                                     : AppDomain.CurrentDomain.BaseDirectory
                             };
                             CrocProcessManager.ApplyProxyEnvironment(psi, strategy.ClearProxyEnv);
+                            _activeDownloadRelay = strategy.RelayAddress ?? "";
+                            UpdateStatusPillTooltip();
 
                             StringBuilder fullOut = new StringBuilder();
                             _receiverNudgeRestart = false;
@@ -12517,7 +13749,23 @@ namespace iMShare
                                     tOut.Start();
                                     tErr.Start();
 
-                                    proc.WaitForExit();
+                                    while (!proc.WaitForExit(4000))
+                                    {
+                                        if (_isDownloadCancelled || mySessionId != _downloadSessionId)
+                                        {
+                                            try { if (!proc.HasExited) proc.Kill(); } catch { }
+                                            break;
+                                        }
+                                        if (!_downloadTransferActive && _downloadSignalService != null)
+                                        {
+                                            _downloadSignalService.SendSignalAsync(new TransferSignalMessage
+                                            {
+                                                type = "hello",
+                                                role = "receiver",
+                                                crocVersion = CrocInstallerService.GetCrocVersionForBinary(crocBin)
+                                            });
+                                        }
+                                    }
                                     tOut.Join(1000);
                                     tErr.Join(1000);
 
@@ -12923,6 +14171,13 @@ namespace iMShare
                 string capturedSpeed = foundSpeed;
                 string capturedETA = foundETA;
                 string capturedStatus = fileIndexStatus;
+
+                if (foundPct.HasValue && foundPct.Value < 100 && string.IsNullOrEmpty(fileIndexStatus))
+                {
+                    long now = AppLogger.GetMonotonicMs();
+                    if (now - _lastDownloadUiTickMs < 66) return;
+                    _lastDownloadUiTickMs = now;
+                }
 
                 Dispatcher.BeginInvoke(new Action(delegate
                 {

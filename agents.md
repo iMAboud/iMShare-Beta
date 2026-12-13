@@ -102,7 +102,7 @@ dev/
 
 ### `CrocProcessManager`
 - `KillAllCrocProcesses()` — kills all active `croc.exe` instances cleanly
-- `DiscoverPublicRelays()` / `ProbeReachableRelays()` — Cloudflare DoH `relays.getcroc.com` lookup + parallel TCP 9009 reachability probing
+- `DiscoverPublicRelays()` / `ProbeReachableRelays()` — Cloudflare DoH `relays.getcroc.com` lookup + RTT-sorted 3m-cached parallel TCP 9009 probing (`GetRelayRttMs`)
 - `ApplyProxyEnvironment()` — clears `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`SOCKS5_PROXY` by default, keeping proxy fallback strategy
 - `BuildTransferStrategies()` — builds prioritized strategies (peer relay, optimal, `--internal-dns`/`--no-local`/`--no-multi`, proxy-preserved, and HTTPS port-443 `--store`)
 - `AppendDebugLog(text)` — routes logs to `AppLogger.Log` and triggers `DebugLogAppended` event
@@ -123,7 +123,7 @@ dev/
 
 ### `TransferSignalService`
 - Dedicated silent signaling channel on `wss://ntfy.sh/imshare_sig_{room}/ws` / `https://ntfy.sh/imshare_sig_{room}`
-- Exchanges `hello`, `relay_update`, `need_https`, and `store_token` payloads without polluting chat UI
+- Exchanges `hello`, `relay_update`, `need_https`, `store_token`, `compressing_reupload`, and `reupload_compressed` payloads (with 4s waiting heartbeats) without polluting chat UI
 
 ---
 
@@ -160,7 +160,7 @@ dev/
   - Floating Recent Transfers Bar with Inline Live Metrics: Header displaying "Recent Transfers" alongside live `_lblDownloadPercent`, `_lblDownloadSpeed`, and `_lblDownloadETA` without vertical layout shift
   - Live Chat Panel: Streamlined 285px dark glass right column with incoming peer identity recognition and inline "+ Add Friend" suggestion cards
 - **Upload View (Floating Queue Hub & Live Previews)**:
-  - Top Action Bar: Secret transfer code with glass `CreateCopyIcon()` button and `CreateBroomIcon()` clear button
+  - Top Action Bar: Toggleable `Compress: ON/OFF` zip pipeline (before or mid-upload with progress, auto-upload & peer retry prompt), quick `Copy Code` pill, `CreateClearIcon()` clear button, and `Ctrl+V` file paste
   - Active Transfer Card: 28x28 rounded live thumbnail / shell icon preview, file name, size, animated progress track, and animated `_uploadSuccessCard` (pop-in green banner on complete)
   - Queue Header Bar: "Transfer Queue" header (`_lblQueueHeader`) with "⚡ Merge All" button (`_btnMergeUpload`) triggering `MergeAllQueueIntoOneTransfer()`
   - Queue Drop Zone: Dotted border container (`_queueDropContainer`) with smooth `ScaleTransform` zoom & neon glow on drag-over, queue items list with interactive Move Up (`▲`), Move Down (`▼`), and Remove (`✕`) buttons, empty state guide, and centered "Upload" button with upload vector icon and raised bottom margin
@@ -181,7 +181,7 @@ dev/
 
 ## Live Screen Streaming, Remote Control & Watching Engine
 
-- **`StreamHost`**: High-performance Win32 screen and window capture loop (`BitBlt` with `CAPTUREBLT` `0x40CC0020`, `PrintWindow` hardware compositing fallback, DPI-aware pixel alignment, reusable memory streams, fast Bilinear + HighSpeed resolution scaling for presets, zero-re-encoding pipeline), crisp 80L–90L JPEG compression, UPnP automatic port forwarding, persistent binary `FastMqttClient` with 15s keepalive ping and auto-reconnect (relay disabled when direct viewers are connected), decoupled non-blocking `ViewerSession` background sender threads with latest-frame slot, thread-safe shutdown with clean capture thread join, direct Win32 `SetCursorPos`/`mouse_event`/`keybd_event` synthesis with dynamic window `GetWindowRect` tracking, `MapVirtualKey` hardware scan-code mapping, and extended-key safety (`KEYEVENTF_EXTENDEDKEY`), consent gate, and permission toggles.
+- **`StreamHost`**: High-performance Win32 screen and window capture loop (`BitBlt` with `CAPTUREBLT` `0x40CC0020`, `PrintWindow` fallback, client-rect DPI coordinate mapping, static-screen hash skip, portrait scaling, adaptive 180KB cloud relay frames, 10m public IP / 30s virtual-filtered local IP caches), UPnP automatic port forwarding, multi-broker + WSS `FastMqttClient` failover (`broker.hivemq.com`/`broker.emqx.io` TCP 1883 & WSS 8884/8084, exponential backoff), decoupled non-blocking `ViewerSession` with 512KB TCP buffers & 5s keepalive pings, and `StreamViewer` reusable frame buffer + non-blocking coalesced background input queue thread.
 - **`StreamViewer`**: Multi-tier hybrid socket & relay client with public IP and UPnP reverse listen port hole punching, strict self-loopback filtering, 60Hz throttled mouse input dispatch, single-slot non-blocking relay decode (`_latestRelayBytes`), lean 64KB TCP socket buffers, Windows key local interception guard, packet deserialization loop, WPF `BitmapSource` frame renderer, normalized coordinate mapper with uniform aspect scaling, input event dispatcher, and control request manager.
 - **`Stream & Watch View`**: Uncluttered top bar with code and PiP thumbnail, Row 2 host permission dock below stage with live toggle buttons (`🖱️ Mouse`, `⌨️ Keyboard`, `🎮 Controller`, `✓ Give All`, `✕ Revoke All`) always visible while streaming, host consent confirmation card, single-slot zero-lag WPF Dispatcher render queues (`_latestViewerFrame`, `_latestLocalFrame`), viewer control badge & request button, video stage with transparent hit-testing for input capture, standby 5x2 friend quick-watch grid, overlay player bar, global panic shortcut (`Ctrl+Shift+S`), and 285px live stream chat & friends sidebar.
 - **`StreamFullscreenWindow`**: Discord-style borderless fullscreen positioned dynamically on the active monitor via Win32 `MonitorFromWindow` and `GetMonitorInfo` to prevent monitor jumping, pure black background, auto-hiding top floating dock (LIVE badge, stream title, live metrics, and `✕ Exit Fullscreen (Esc)` button), fading after 2.5s idle mouse inactivity, and seamless remote input capture forwarding.
