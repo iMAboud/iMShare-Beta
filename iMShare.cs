@@ -4282,6 +4282,7 @@ namespace iMShare
         private readonly Dictionary<string, string> _lastStoreTokens = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private string _peerDownloadCrocVersion = null;
         private string _peerDownloadRelay = null;
+        private volatile bool _peerDownloadSenderOnline = false;
         private string _peerDownloadStoreToken = null;
 
         private Border _rootBorder;
@@ -7642,6 +7643,10 @@ namespace iMShare
                 if (!string.IsNullOrEmpty(sig.relay)) trSig.peer_relay = sig.relay;
             }
 
+            if (sig.type == "hello" || sig.type == "relay_update")
+            {
+                _peerDownloadSenderOnline = true;
+            }
             if (sig.type == "store_token" && !string.IsNullOrEmpty(sig.storeToken))
             {
                 _peerDownloadStoreToken = sig.storeToken;
@@ -7772,6 +7777,13 @@ namespace iMShare
             if (_uploadSignalService != null && !string.IsNullOrEmpty(code))
             {
                 _uploadSignalService.ConnectRoom(code);
+                _uploadSignalService.SendSignalAsync(new TransferSignalMessage
+                {
+                    type = "hello",
+                    role = "sender",
+                    crocVersion = CrocInstallerService.GetInstalledCrocVersion(),
+                    relay = ""
+                });
             }
 
             if (_activeUploadTrace == null || !string.Equals(_activeUploadTrace.room_hash, SessionTelemetry.ComputeRoomHash(code), StringComparison.Ordinal))
@@ -8857,6 +8869,7 @@ namespace iMShare
                 {
                     _peerDownloadCrocVersion = null;
                     _peerDownloadRelay = null;
+                    _peerDownloadSenderOnline = false;
                     _peerDownloadStoreToken = isDirectStoreToken ? code : null;
                     _activeOfflineDropId = knownOfflineDropId;
                 }
@@ -8944,8 +8957,8 @@ namespace iMShare
                     offlineFetchDone.Set();
                 }
 
-                // Wait up to 1800ms for sender's relay hello/replay from WebSocket before spawning croc
-                for (int w = 0; w < 72; w++)
+                // Wait up to 2500ms for sender's relay hello/replay from WebSocket before spawning croc
+                for (int w = 0; w < 100; w++)
                 {
                     if (_isDownloadCancelled || mySessionId != _downloadSessionId) break;
                     if (!string.IsNullOrEmpty(_peerDownloadRelay) || !string.IsNullOrEmpty(_peerDownloadStoreToken)) break;
@@ -8970,8 +8983,11 @@ namespace iMShare
                             }
                         }));
 
-                        // Online transfer ALWAYS takes priority if sender sent hello/relay!
-                        bool senderIsOnline = !string.IsNullOrEmpty(_peerDownloadRelay) || !string.IsNullOrEmpty(_peerDownloadStoreToken);
+                        // Online transfer ALWAYS takes priority if sender sent hello/relay or is recently active!
+                        bool senderIsOnline = _peerDownloadSenderOnline
+                            || !string.IsNullOrEmpty(_peerDownloadRelay)
+                            || !string.IsNullOrEmpty(_peerDownloadStoreToken)
+                            || TransferSignalService.IsSenderRecentlyActive(code);
                         if (!senderIsOnline)
                         {
                             if (dropCount == 1)
@@ -8984,26 +9000,60 @@ namespace iMShare
                             }
                             else
                             {
-                                // Multiple offline files: let friend pick 1 or multiple!
+                                // Multiple offline files: let friend pick 1 or multiple, or connect live!
+                                bool tryLiveInstead = false;
+                                var pickerDone = new ManualResetEventSlim(false);
                                 Dispatcher.BeginInvoke(new Action(delegate
                                 {
-                                    if (mySessionId != _downloadSessionId) return;
-                                    _isDownloadWorking = false;
-                                    _activeDownloadCode = null;
-                                    _dotTimer.Stop();
-                                    if (_pbDownloadTrack != null) _pbDownloadTrack.Visibility = Visibility.Collapsed;
-                                    if (_spDownloadLiveInfo != null) _spDownloadLiveInfo.Visibility = Visibility.Collapsed;
-                                    if (_btnStartDownload != null)
+                                    try
                                     {
-                                        _btnStartDownload.Content = UIStyles.CreateDownloadIcon(Brushes.White, 16);
-                                        _btnStartDownload.IsEnabled = true;
+                                        if (mySessionId != _downloadSessionId) return;
+                                        var dlg = new OfflinePickerDialog(_lastPeerOfflineCode ?? "", _lastPeerOfflineDrops, _lastPeerOfflineNowSec, true) { Owner = this };
+                                        bool? res = dlg.ShowDialog();
+                                        if (res == true && dlg.SelectedDrops != null && dlg.SelectedDrops.Count > 0)
+                                        {
+                                            _isDownloadWorking = false;
+                                            _activeDownloadCode = null;
+                                            _dotTimer.Stop();
+                                            StartOfflineBatchDownload(dlg.SelectedDrops);
+                                            return;
+                                        }
+                                        if (dlg.TryLiveRequested)
+                                        {
+                                            tryLiveInstead = true;
+                                            return;
+                                        }
+                                        _isDownloadWorking = false;
+                                        _activeDownloadCode = null;
+                                        _dotTimer.Stop();
+                                        if (_pbDownloadTrack != null) _pbDownloadTrack.Visibility = Visibility.Collapsed;
+                                        if (_spDownloadLiveInfo != null) _spDownloadLiveInfo.Visibility = Visibility.Collapsed;
+                                        if (_btnStartDownload != null)
+                                        {
+                                            _btnStartDownload.Content = UIStyles.CreateDownloadIcon(Brushes.White, 16);
+                                            _btnStartDownload.IsEnabled = true;
+                                        }
+                                        SetDownloadStatus(dropCount + " offline files ready", Color.FromRgb(0, 210, 245));
                                     }
-                                    SetDownloadStatus(dropCount + " offline files ready", Color.FromRgb(0, 210, 245));
-                                    OpenOfflinePickerForPeer();
+                                    finally
+                                    {
+                                        pickerDone.Set();
+                                    }
                                 }));
-                                return;
+                                pickerDone.Wait();
+                                if (!tryLiveInstead) return;
                             }
                         }
+                    }
+                }
+
+                if (_peerDownloadSenderOnline && string.IsNullOrEmpty(_peerDownloadRelay) && string.IsNullOrEmpty(_peerDownloadStoreToken))
+                {
+                    for (int w = 0; w < 100; w++)
+                    {
+                        if (_isDownloadCancelled || mySessionId != _downloadSessionId) break;
+                        if (!string.IsNullOrEmpty(_peerDownloadRelay) || !string.IsNullOrEmpty(_peerDownloadStoreToken)) break;
+                        Thread.Sleep(25);
                     }
                 }
 
@@ -12749,10 +12799,11 @@ namespace iMShare
     public class OfflinePickerDialog : Window
     {
         public List<OfflineDropItem> SelectedDrops { get; private set; }
+        public bool TryLiveRequested { get; private set; }
         private readonly List<CheckBox> _checks = new List<CheckBox>();
         private Button _btnDownload;
 
-        public OfflinePickerDialog(string friendCode, List<OfflineDropItem> drops, long nowSec)
+        public OfflinePickerDialog(string friendCode, List<OfflineDropItem> drops, long nowSec, bool showConnectLive = false)
         {
             SelectedDrops = new List<OfflineDropItem>();
             Title = "Offline Files Available";
@@ -12878,6 +12929,21 @@ namespace iMShare
             Grid.SetRow(scroll, 1);
 
             var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 12, 0, 0) };
+            if (showConnectLive)
+            {
+                var btnLive = new Button
+                {
+                    Content = "Connect Live",
+                    Height = 32,
+                    Padding = new Thickness(14, 0, 14, 0),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 138, 92, 246), Color.FromArgb(75, 138, 92, 246), Color.FromArgb(110, 138, 92, 246), Color.FromRgb(210, 190, 255), 16)
+                };
+                btnLive.Click += (s, e) => { TryLiveRequested = true; DialogResult = false; Close(); };
+                footer.Children.Add(btnLive);
+            }
             var btnCancel = new Button
             {
                 Content = "Cancel",
