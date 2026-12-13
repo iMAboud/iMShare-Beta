@@ -438,25 +438,18 @@ namespace iMShare
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
-        public static bool EnableWindows11MicaBackdrop(IntPtr hwnd)
+        public static bool ConfigureUnifiedWin11Frame(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return false;
             try
             {
-                var m = new DWM_MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-                DwmExtendFrameIntoClientArea(hwnd, ref m);
                 int darkMode = 1;
                 DwmSetWindowAttribute(hwnd, 20, ref darkMode, 4);
                 int cornerPref = 2; // DWMWCP_ROUND
                 DwmSetWindowAttribute(hwnd, 33, ref cornerPref, 4);
-                int backdrop = 4; // DWMSBT_TABBEDWINDOW (Mica Alt)
-                int hr = DwmSetWindowAttribute(hwnd, 38, ref backdrop, 4);
-                if (hr != 0)
-                {
-                    backdrop = 2; // DWMSBT_MAINWINDOW (Mica)
-                    hr = DwmSetWindowAttribute(hwnd, 38, ref backdrop, 4);
-                }
-                return hr == 0;
+                int borderColor = 0x003C2E24; // consistent subtle dark slate border focused/unfocused
+                DwmSetWindowAttribute(hwnd, 34, ref borderColor, 4);
+                return true;
             }
             catch
             {
@@ -3231,6 +3224,23 @@ namespace iMShare
             return vb;
         }
 
+        public static FrameworkElement CreateChevronRightIcon(Brush strokeBrush, double size = 12)
+        {
+            var vb = new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 9,5.5 L 15.5,12 L 9,18.5"),
+                Stroke = strokeBrush,
+                StrokeThickness = 2.0,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round
+            });
+            vb.Child = canvas;
+            return vb;
+        }
+
         public static FrameworkElement CreateMaxIcon(Brush strokeBrush, double size = 12)
         {
             var vb = new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
@@ -3564,114 +3574,311 @@ namespace iMShare
             return style;
         }
 
-        public static Style CreateModernScrollViewerStyle()
+        public static Style CreateFadeCaptionButtonStyle(Color barColor, Color hoverFillColor, Color pressFillColor, CornerRadius barRadius, CornerRadius hoverRadius)
         {
             try
             {
-                string xaml = @"
+                string barHex = string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", barColor.A, barColor.R, barColor.G, barColor.B);
+                string hoverHex = string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", hoverFillColor.A, hoverFillColor.R, hoverFillColor.G, hoverFillColor.B);
+                string pressHex = string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", pressFillColor.A, pressFillColor.R, pressFillColor.G, pressFillColor.B);
+                string barRadStr = string.Format("{0},{1},{2},{3}", barRadius.TopLeft, barRadius.TopRight, barRadius.BottomRight, barRadius.BottomLeft);
+                string hovRadStr = string.Format("{0},{1},{2},{3}", hoverRadius.TopLeft, hoverRadius.TopRight, hoverRadius.BottomRight, hoverRadius.BottomLeft);
+                string xaml = string.Format(@"
 <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
        xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
-       TargetType='{x:Type ScrollViewer}'>
+       TargetType='{{x:Type Button}}'>
     <Setter Property='OverridesDefaultStyle' Value='True'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='BorderThickness' Value='0'/>
+    <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'>
         <Setter.Value>
-            <ControlTemplate TargetType='{x:Type ScrollViewer}'>
-                <Grid Background='Transparent'>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width='*'/>
-                        <ColumnDefinition Width='Auto'/>
-                    </Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height='*'/>
-                        <RowDefinition Height='Auto'/>
-                    </Grid.RowDefinitions>
-                    <ScrollContentPresenter Grid.Column='0' Grid.Row='0' Margin='0,0,2,0' CanContentScroll='{TemplateBinding CanContentScroll}'/>
-                    <ScrollBar Grid.Column='1' Grid.Row='0' x:Name='PART_VerticalScrollBar'
-                               Value='{TemplateBinding VerticalOffset}'
-                               Maximum='{TemplateBinding ScrollableHeight}'
-                               ViewportSize='{TemplateBinding ViewportHeight}'
-                               Visibility='{TemplateBinding ComputedVerticalScrollBarVisibility}'
-                               Width='6' Margin='2,0,0,0'>
-                        <ScrollBar.Style>
-                            <Style TargetType='{x:Type ScrollBar}'>
-                                <Setter Property='OverridesDefaultStyle' Value='True'/>
-                                <Setter Property='Template'>
-                                    <Setter.Value>
-                                        <ControlTemplate TargetType='{x:Type ScrollBar}'>
-                                            <Track x:Name='PART_Track' IsDirectionReversed='True'>
-                                                <Track.Thumb>
-                                                    <Thumb>
-                                                        <Thumb.Template>
-                                                            <ControlTemplate TargetType='{x:Type Thumb}'>
-                                                                <Border x:Name='thumbBorder' CornerRadius='3' Background='#55FFFFFF' Margin='0,2,0,2'/>
-                                                                <ControlTemplate.Triggers>
-                                                                    <Trigger Property='IsMouseOver' Value='True'>
-                                                                        <Setter TargetName='thumbBorder' Property='Background' Value='#99FFFFFF'/>
-                                                                    </Trigger>
-                                                                    <Trigger Property='IsDragging' Value='True'>
-                                                                        <Setter TargetName='thumbBorder' Property='Background' Value='#CC00B4D8'/>
-                                                                    </Trigger>
-                                                                </ControlTemplate.Triggers>
-                                                            </ControlTemplate>
-                                                        </Thumb.Template>
-                                                    </Thumb>
-                                                </Track.Thumb>
-                                            </Track>
-                                        </ControlTemplate>
-                                    </Setter.Value>
-                                </Setter>
-                            </Style>
-                        </ScrollBar.Style>
-                    </ScrollBar>
-                    <ScrollBar Grid.Column='0' Grid.Row='1' x:Name='PART_HorizontalScrollBar'
-                               Orientation='Horizontal'
-                               Value='{TemplateBinding HorizontalOffset}'
-                               Maximum='{TemplateBinding ScrollableWidth}'
-                               ViewportSize='{TemplateBinding ViewportWidth}'
-                               Visibility='{TemplateBinding ComputedHorizontalScrollBarVisibility}'
-                               Height='6' Margin='0,2,0,0'>
-                        <ScrollBar.Style>
-                            <Style TargetType='{x:Type ScrollBar}'>
-                                <Setter Property='OverridesDefaultStyle' Value='True'/>
-                                <Setter Property='Template'>
-                                    <Setter.Value>
-                                        <ControlTemplate TargetType='{x:Type ScrollBar}'>
-                                            <Track x:Name='PART_Track'>
-                                                <Track.Thumb>
-                                                    <Thumb>
-                                                        <Thumb.Template>
-                                                            <ControlTemplate TargetType='{x:Type Thumb}'>
-                                                                <Border x:Name='thumbBorderH' CornerRadius='3' Background='#55FFFFFF' Margin='2,0,2,0'/>
-                                                                <ControlTemplate.Triggers>
-                                                                    <Trigger Property='IsMouseOver' Value='True'>
-                                                                        <Setter TargetName='thumbBorderH' Property='Background' Value='#99FFFFFF'/>
-                                                                    </Trigger>
-                                                                    <Trigger Property='IsDragging' Value='True'>
-                                                                        <Setter TargetName='thumbBorderH' Property='Background' Value='#CC00B4D8'/>
-                                                                    </Trigger>
-                                                                </ControlTemplate.Triggers>
-                                                            </ControlTemplate>
-                                                        </Thumb.Template>
-                                                    </Thumb>
-                                                </Track.Thumb>
-                                            </Track>
-                                        </ControlTemplate>
-                                    </Setter.Value>
-                                </Setter>
-                            </Style>
-                        </ScrollBar.Style>
-                    </ScrollBar>
+            <ControlTemplate TargetType='{{x:Type Button}}'>
+                <Grid Background='Transparent' SnapsToDevicePixels='True'>
+                    <Border x:Name='hoverBg' CornerRadius='{4}' Margin='2,2,2,1' Background='{1}' Opacity='0'/>
+                    <Border x:Name='topBar' Height='4.5' VerticalAlignment='Top' CornerRadius='{3}' Background='{0}' Opacity='0.92'/>
+                    <ContentPresenter x:Name='iconHost' HorizontalAlignment='Center' VerticalAlignment='Center' Margin='0,2,0,0' Opacity='0'/>
                 </Grid>
+                <ControlTemplate.Triggers>
+                    <Trigger Property='IsMouseOver' Value='True'>
+                        <Trigger.EnterActions>
+                            <BeginStoryboard>
+                                <Storyboard>
+                                    <DoubleAnimation Storyboard.TargetName='iconHost' Storyboard.TargetProperty='Opacity' To='1' Duration='0:0:0.14'/>
+                                    <DoubleAnimation Storyboard.TargetName='hoverBg' Storyboard.TargetProperty='Opacity' To='1' Duration='0:0:0.14'/>
+                                    <DoubleAnimation Storyboard.TargetName='topBar' Storyboard.TargetProperty='Opacity' To='0' Duration='0:0:0.14'/>
+                                </Storyboard>
+                            </BeginStoryboard>
+                        </Trigger.EnterActions>
+                        <Trigger.ExitActions>
+                            <BeginStoryboard>
+                                <Storyboard>
+                                    <DoubleAnimation Storyboard.TargetName='iconHost' Storyboard.TargetProperty='Opacity' To='0' Duration='0:0:0.18'/>
+                                    <DoubleAnimation Storyboard.TargetName='hoverBg' Storyboard.TargetProperty='Opacity' To='0' Duration='0:0:0.18'/>
+                                    <DoubleAnimation Storyboard.TargetName='topBar' Storyboard.TargetProperty='Opacity' To='0.92' Duration='0:0:0.18'/>
+                                </Storyboard>
+                            </BeginStoryboard>
+                        </Trigger.ExitActions>
+                    </Trigger>
+                    <Trigger Property='IsPressed' Value='True'>
+                        <Setter TargetName='hoverBg' Property='Background' Value='{2}'/>
+                    </Trigger>
+                </ControlTemplate.Triggers>
             </ControlTemplate>
         </Setter.Value>
     </Setter>
-</Style>";
+</Style>", barHex, hoverHex, pressHex, barRadStr, hovRadStr);
                 return (Style)System.Windows.Markup.XamlReader.Parse(xaml);
+            }
+            catch
+            {
+                return new Style(typeof(Button));
+            }
+        }
+
+        public static Style CreateModernScrollBarStyle(Color? accentColor = null)
+        {
+            try
+            {
+                Color acc = accentColor ?? Color.FromRgb(0, 210, 245);
+                string dragHex = string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", (byte)210, acc.R, acc.G, acc.B);
+                string xaml = string.Format(@"
+<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+       TargetType='{{x:Type ScrollBar}}'>
+    <Setter Property='OverridesDefaultStyle' Value='True'/>
+    <Setter Property='SnapsToDevicePixels' Value='True'/>
+    <Setter Property='Width' Value='6'/>
+    <Setter Property='MinWidth' Value='6'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='Template'>
+        <Setter.Value>
+            <ControlTemplate TargetType='{{x:Type ScrollBar}}'>
+                <Track x:Name='PART_Track' IsDirectionReversed='True'>
+                    <Track.DecreaseRepeatButton>
+                        <RepeatButton Command='ScrollBar.PageUpCommand' Focusable='False'>
+                            <RepeatButton.Template>
+                                <ControlTemplate TargetType='{{x:Type RepeatButton}}'>
+                                    <Border Background='Transparent'/>
+                                </ControlTemplate>
+                            </RepeatButton.Template>
+                        </RepeatButton>
+                    </Track.DecreaseRepeatButton>
+                    <Track.IncreaseRepeatButton>
+                        <RepeatButton Command='ScrollBar.PageDownCommand' Focusable='False'>
+                            <RepeatButton.Template>
+                                <ControlTemplate TargetType='{{x:Type RepeatButton}}'>
+                                    <Border Background='Transparent'/>
+                                </ControlTemplate>
+                            </RepeatButton.Template>
+                        </RepeatButton>
+                    </Track.IncreaseRepeatButton>
+                    <Track.Thumb>
+                        <Thumb>
+                            <Thumb.Template>
+                                <ControlTemplate TargetType='{{x:Type Thumb}}'>
+                                    <Border x:Name='thumbBorder' CornerRadius='2.5' Background='#3EFFFFFF' Margin='1,2,1,2'/>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property='IsMouseOver' Value='True'>
+                                            <Setter TargetName='thumbBorder' Property='Background' Value='#78FFFFFF'/>
+                                            <Setter TargetName='thumbBorder' Property='Margin' Value='0,2,0,2'/>
+                                        </Trigger>
+                                        <Trigger Property='IsDragging' Value='True'>
+                                            <Setter TargetName='thumbBorder' Property='Background' Value='{0}'/>
+                                            <Setter TargetName='thumbBorder' Property='Margin' Value='0,2,0,2'/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Thumb.Template>
+                        </Thumb>
+                    </Track.Thumb>
+                </Track>
+            </ControlTemplate>
+        </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+        <Trigger Property='Orientation' Value='Horizontal'>
+            <Setter Property='Width' Value='Auto'/>
+            <Setter Property='MinWidth' Value='0'/>
+            <Setter Property='Height' Value='6'/>
+            <Setter Property='MinHeight' Value='6'/>
+            <Setter Property='Template'>
+                <Setter.Value>
+                    <ControlTemplate TargetType='{{x:Type ScrollBar}}'>
+                        <Track x:Name='PART_Track' IsDirectionReversed='False'>
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Command='ScrollBar.PageLeftCommand' Focusable='False'>
+                                    <RepeatButton.Template>
+                                        <ControlTemplate TargetType='{{x:Type RepeatButton}}'>
+                                            <Border Background='Transparent'/>
+                                        </ControlTemplate>
+                                    </RepeatButton.Template>
+                                </RepeatButton>
+                            </Track.DecreaseRepeatButton>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Command='ScrollBar.PageRightCommand' Focusable='False'>
+                                    <RepeatButton.Template>
+                                        <ControlTemplate TargetType='{{x:Type RepeatButton}}'>
+                                            <Border Background='Transparent'/>
+                                        </ControlTemplate>
+                                    </RepeatButton.Template>
+                                </RepeatButton>
+                            </Track.IncreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb>
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType='{{x:Type Thumb}}'>
+                                            <Border x:Name='thumbBorderH' CornerRadius='2.5' Background='#3EFFFFFF' Margin='2,1,2,1'/>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property='IsMouseOver' Value='True'>
+                                                    <Setter TargetName='thumbBorderH' Property='Background' Value='#78FFFFFF'/>
+                                                    <Setter TargetName='thumbBorderH' Property='Margin' Value='2,0,2,0'/>
+                                                </Trigger>
+                                                <Trigger Property='IsDragging' Value='True'>
+                                                    <Setter TargetName='thumbBorderH' Property='Background' Value='{0}'/>
+                                                    <Setter TargetName='thumbBorderH' Property='Margin' Value='2,0,2,0'/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                        </Track>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Trigger>
+    </Style.Triggers>
+</Style>", dragHex);
+                return (Style)System.Windows.Markup.XamlReader.Parse(xaml);
+            }
+            catch
+            {
+                return new Style(typeof(ScrollBar));
+            }
+        }
+
+        public static Style CreateModernScrollViewerStyle(Color? accentColor = null)
+        {
+            try
+            {
+                var style = new Style(typeof(ScrollViewer));
+                style.Setters.Add(new Setter(Control.OverridesDefaultStyleProperty, true));
+                string tplXaml = @"
+<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+                 TargetType='{x:Type ScrollViewer}'>
+    <Grid Background='Transparent'>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width='*'/>
+            <ColumnDefinition Width='Auto'/>
+        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition Height='*'/>
+            <RowDefinition Height='Auto'/>
+        </Grid.RowDefinitions>
+        <ScrollContentPresenter Grid.Column='0' Grid.Row='0' Margin='0,0,2,0' CanContentScroll='{TemplateBinding CanContentScroll}'/>
+        <ScrollBar Grid.Column='1' Grid.Row='0' x:Name='PART_VerticalScrollBar'
+                   Value='{TemplateBinding VerticalOffset}'
+                   Maximum='{TemplateBinding ScrollableHeight}'
+                   ViewportSize='{TemplateBinding ViewportHeight}'
+                   Visibility='{TemplateBinding ComputedVerticalScrollBarVisibility}'
+                   Margin='3,2,0,2'/>
+        <ScrollBar Grid.Column='0' Grid.Row='1' x:Name='PART_HorizontalScrollBar'
+                   Orientation='Horizontal'
+                   Value='{TemplateBinding HorizontalOffset}'
+                   Maximum='{TemplateBinding ScrollableWidth}'
+                   ViewportSize='{TemplateBinding ViewportWidth}'
+                   Visibility='{TemplateBinding ComputedHorizontalScrollBarVisibility}'
+                   Margin='0,3,0,0'/>
+    </Grid>
+</ControlTemplate>";
+                var tpl = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(tplXaml);
+                tpl.Resources.Add(typeof(ScrollBar), CreateModernScrollBarStyle(accentColor));
+                style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+                return style;
             }
             catch
             {
                 return new Style(typeof(ScrollViewer));
             }
+        }
+
+        public static Style CreateModernCheckBoxStyle(Color? accentColor = null)
+        {
+            try
+            {
+                Color acc = accentColor ?? Color.FromRgb(0, 196, 232);
+                string onFill = string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", (byte)210, acc.R, acc.G, acc.B);
+                string onBorder = string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", (byte)255, acc.R, acc.G, acc.B);
+                string onHoverFill = string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", (byte)242, acc.R, acc.G, acc.B);
+                string xaml = string.Format(@"
+<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+       TargetType='{{x:Type CheckBox}}'>
+    <Setter Property='OverridesDefaultStyle' Value='True'/>
+    <Setter Property='SnapsToDevicePixels' Value='True'/>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='VerticalContentAlignment' Value='Center'/>
+    <Setter Property='Template'>
+        <Setter.Value>
+            <ControlTemplate TargetType='{{x:Type CheckBox}}'>
+                <Border Background='Transparent' SnapsToDevicePixels='True'>
+                    <StackPanel Orientation='Horizontal' VerticalAlignment='Center'>
+                        <Border x:Name='track' Width='36' Height='20' CornerRadius='10' Background='#18FFFFFF' BorderBrush='#48FFFFFF' BorderThickness='1' VerticalAlignment='Center'>
+                            <Border x:Name='thumb' Width='14' Height='14' CornerRadius='7' Background='#D0DBE8' HorizontalAlignment='Left' VerticalAlignment='Center' Margin='2,0,0,0'/>
+                        </Border>
+                        <ContentPresenter x:Name='cp' Margin='10,0,0,0' VerticalAlignment='Center' RecognizesAccessKey='True'/>
+                    </StackPanel>
+                </Border>
+                <ControlTemplate.Triggers>
+                    <Trigger Property='Content' Value='{{x:Null}}'>
+                        <Setter TargetName='cp' Property='Visibility' Value='Collapsed'/>
+                    </Trigger>
+                    <Trigger Property='IsMouseOver' Value='True'>
+                        <Setter TargetName='track' Property='Background' Value='#26FFFFFF'/>
+                        <Setter TargetName='track' Property='BorderBrush' Value='#78FFFFFF'/>
+                        <Setter TargetName='thumb' Property='Background' Value='#FFFFFF'/>
+                    </Trigger>
+                    <Trigger Property='IsChecked' Value='True'>
+                        <Setter TargetName='track' Property='Background' Value='{0}'/>
+                        <Setter TargetName='track' Property='BorderBrush' Value='{1}'/>
+                        <Setter TargetName='thumb' Property='HorizontalAlignment' Value='Right'/>
+                        <Setter TargetName='thumb' Property='Margin' Value='0,0,2,0'/>
+                        <Setter TargetName='thumb' Property='Background' Value='#FFFFFF'/>
+                    </Trigger>
+                    <MultiTrigger>
+                        <MultiTrigger.Conditions>
+                            <Condition Property='IsChecked' Value='True'/>
+                            <Condition Property='IsMouseOver' Value='True'/>
+                        </MultiTrigger.Conditions>
+                        <Setter TargetName='track' Property='Background' Value='{2}'/>
+                    </MultiTrigger>
+                    <Trigger Property='IsEnabled' Value='False'>
+                        <Setter Property='Opacity' Value='0.45'/>
+                    </Trigger>
+                </ControlTemplate.Triggers>
+            </ControlTemplate>
+        </Setter.Value>
+    </Setter>
+</Style>", onFill, onBorder, onHoverFill);
+                return (Style)System.Windows.Markup.XamlReader.Parse(xaml);
+            }
+            catch
+            {
+                return new Style(typeof(CheckBox));
+            }
+        }
+
+        public static void ApplyModernControlResources(Window win, Color accentColor)
+        {
+            if (win == null) return;
+            try
+            {
+                win.Resources[typeof(ScrollBar)] = CreateModernScrollBarStyle(accentColor);
+                win.Resources[typeof(CheckBox)] = CreateModernCheckBoxStyle(accentColor);
+            }
+            catch { }
         }
     }
     #endregion
@@ -3848,10 +4055,11 @@ namespace iMShare
 
             Title = "iMShare";
             FontFamily = UIStyles.GetModernFontFamily();
+            UIStyles.ApplyModernControlResources(this, Color.FromRgb(0, 210, 245));
             TaskbarItemInfo = new System.Windows.Shell.TaskbarItemInfo();
-            WindowStyle = WindowStyle.SingleBorderWindow;
+            WindowStyle = WindowStyle.None;
             AllowsTransparency = false;
-            Background = new SolidColorBrush(Color.FromRgb(23, 25, 34));
+            Background = new SolidColorBrush(Color.FromRgb(21, 24, 34));
             Width = 760;
             Height = 640;
             MinWidth = 640;
@@ -3860,9 +4068,9 @@ namespace iMShare
 
             var chrome = new System.Windows.Shell.WindowChrome
             {
-                CaptionHeight = 52,
+                CaptionHeight = 50,
                 CornerRadius = new CornerRadius(12),
-                GlassFrameThickness = new Thickness(-1),
+                GlassFrameThickness = new Thickness(0),
                 ResizeBorderThickness = new Thickness(6),
                 UseAeroCaptionButtons = false
             };
@@ -3881,13 +4089,9 @@ namespace iMShare
                 var source = HwndSource.FromHwnd(handle);
                 if (source != null)
                 {
-                    try { source.CompositionTarget.BackgroundColor = Colors.Transparent; } catch { }
+                    source.AddHook(WindowProc);
                 }
-                if (NativeMethods.EnableWindows11MicaBackdrop(handle) && _rootBorder != null)
-                {
-                    Background = Brushes.Transparent;
-                    _rootBorder.Background = new SolidColorBrush(Color.FromArgb(148, 19, 21, 29));
-                }
+                NativeMethods.ConfigureUnifiedWin11Frame(handle);
             };
 
             BuildModernWpfUI();
@@ -3957,7 +4161,7 @@ namespace iMShare
             _rootBorder = new Border
             {
                 CornerRadius = new CornerRadius(0),
-                Background = new SolidColorBrush(Color.FromRgb(23, 25, 34)),
+                Background = new SolidColorBrush(Color.FromRgb(21, 24, 34)),
                 BorderThickness = new Thickness(0),
                 Margin = new Thickness(0),
                 ClipToBounds = true,
@@ -4001,14 +4205,14 @@ namespace iMShare
             _mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(54) });
             _mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // 3-Zone Windows 11 Native Header (Brand | Segmented Mode Tabs | Grouped Controls)
-            Grid titleBar = new Grid { Background = Brushes.Transparent, Margin = new Thickness(18, 4, 12, 0) };
-            titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            // 3-Zone Windows 11 Native Header (Brand | Segmented Mode Tabs | Grouped Controls & Top-Edge Fade Captions)
+            Grid titleBar = new Grid { Background = Brushes.Transparent, Margin = new Thickness(18, 0, 0, 0) };
             titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             // Left: Minimal Brand + Quiet Version Chip + Icon-Only GitHub Link
-            StackPanel spTitleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            StackPanel spTitleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
             var brandMark = UIStyles.CreateBrandMarkIcon(20);
             brandMark.Margin = new Thickness(0, 0, 9, 0);
             TextBlock tbTitleBold = new TextBlock
@@ -4102,12 +4306,17 @@ namespace iMShare
             titleBar.Children.Add(navCapsule);
             Grid.SetColumn(navCapsule, 1);
 
-            // Right: Status + Conditional Update + Grouped Settings & Native Caption Buttons
+            // Right: Status + Conditional Update + Settings + Top-Edge Fade Caption Bars
+            Grid gTitleRight = new Grid();
+            gTitleRight.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            gTitleRight.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
             StackPanel spTitleBtns = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 4, 6, 0)
             };
 
             _btnAppUpdate = new Button
@@ -4205,33 +4414,48 @@ namespace iMShare
 
             _btnMin = new Button
             {
-                Content = UIStyles.CreateMinIcon(Brushes.White, 12),
-                Width = 36,
-                Height = 30,
+                Content = UIStyles.CreateMinIcon(Brushes.White, 11.5),
+                Width = 34,
+                Height = 28,
                 ToolTip = "Minimize",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(24, 255, 255, 255), Color.FromArgb(42, 255, 255, 255), Colors.White, 7)
+                Style = UIStyles.CreateFadeCaptionButtonStyle(
+                    Color.FromArgb(220, 42, 118, 174),
+                    Color.FromArgb(145, 37, 99, 175),
+                    Color.FromArgb(200, 29, 78, 216),
+                    new CornerRadius(0, 0, 0, 3),
+                    new CornerRadius(6))
             };
             _btnMin.Click += (s, e) => { AppLogger.Log("Minimize button clicked"); WindowState = WindowState.Minimized; };
             System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(_btnMin, true);
 
             _btnMax = new Button
             {
-                Content = UIStyles.CreateMaxIcon(Brushes.White, 12),
-                Width = 36,
-                Height = 30,
+                Content = UIStyles.CreateMaxIcon(Brushes.White, 11.5),
+                Width = 34,
+                Height = 28,
                 ToolTip = "Maximize",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(24, 255, 255, 255), Color.FromArgb(42, 255, 255, 255), Colors.White, 7)
+                Style = UIStyles.CreateFadeCaptionButtonStyle(
+                    Color.FromArgb(220, 98, 76, 170),
+                    Color.FromArgb(155, 110, 82, 200),
+                    Color.FromArgb(210, 124, 58, 237),
+                    new CornerRadius(0),
+                    new CornerRadius(6))
             };
             _btnMax.Click += (s, e) => ToggleMaximize();
             System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(_btnMax, true);
 
             _btnClose = new Button
             {
-                Content = UIStyles.CreateCloseIcon(Brushes.White, 12),
+                Content = UIStyles.CreateCloseIcon(Brushes.White, 11.5),
                 Width = 38,
-                Height = 30,
+                Height = 28,
                 ToolTip = "Close",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 196, 43, 28), Color.FromRgb(196, 43, 28), Color.FromRgb(175, 35, 22), Colors.White, 7)
+                Style = UIStyles.CreateFadeCaptionButtonStyle(
+                    Color.FromArgb(225, 162, 52, 72),
+                    Color.FromRgb(196, 43, 40),
+                    Color.FromRgb(165, 32, 30),
+                    new CornerRadius(0, 0, 2, 0),
+                    new CornerRadius(6, 10, 6, 6))
             };
             _btnClose.Click += (s, e) => { AppLogger.Log("Close button clicked"); Close(); };
             System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(_btnClose, true);
@@ -4239,12 +4463,25 @@ namespace iMShare
             spTitleBtns.Children.Add(_btnAppUpdate);
             spTitleBtns.Children.Add(_statusPillBorder);
             spTitleBtns.Children.Add(_btnSettings);
-            spTitleBtns.Children.Add(_btnMin);
-            spTitleBtns.Children.Add(_btnMax);
-            spTitleBtns.Children.Add(_btnClose);
 
-            titleBar.Children.Add(spTitleBtns);
-            Grid.SetColumn(spTitleBtns, 2);
+            StackPanel spCaptionCluster = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Top,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0)
+            };
+            spCaptionCluster.Children.Add(_btnMin);
+            spCaptionCluster.Children.Add(_btnMax);
+            spCaptionCluster.Children.Add(_btnClose);
+
+            gTitleRight.Children.Add(spTitleBtns);
+            Grid.SetColumn(spTitleBtns, 0);
+            gTitleRight.Children.Add(spCaptionCluster);
+            Grid.SetColumn(spCaptionCluster, 1);
+
+            titleBar.Children.Add(gTitleRight);
+            Grid.SetColumn(gTitleRight, 2);
             _mainGrid.Children.Add(titleBar);
             Grid.SetRow(titleBar, 0);
 
@@ -4262,6 +4499,36 @@ namespace iMShare
             rootLayerGrid.Children.Add(_mainGrid);
             _rootBorder.Child = rootLayerGrid;
             Content = _rootBorder;
+        }
+
+        private IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == NativeMethods.WM_GETMINMAXINFO)
+            {
+                try
+                {
+                    var mmi = (NativeMethods.MINMAXINFO)Marshal.PtrToStructure(lParam, typeof(NativeMethods.MINMAXINFO));
+                    IntPtr monitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+                    if (monitor != IntPtr.Zero)
+                    {
+                        var mi = new NativeMethods.MONITORINFO();
+                        mi.cbSize = Marshal.SizeOf(typeof(NativeMethods.MONITORINFO));
+                        if (NativeMethods.GetMonitorInfo(monitor, ref mi))
+                        {
+                            NativeMethods.RECT rcWork = mi.rcWork;
+                            NativeMethods.RECT rcMon = mi.rcMonitor;
+                            mmi.ptMaxPosition.X = Math.Abs(rcWork.Left - rcMon.Left);
+                            mmi.ptMaxPosition.Y = Math.Abs(rcWork.Top - rcMon.Top);
+                            mmi.ptMaxSize.X = Math.Abs(rcWork.Right - rcWork.Left);
+                            mmi.ptMaxSize.Y = Math.Abs(rcWork.Bottom - rcWork.Top);
+                        }
+                    }
+                    Marshal.StructureToPtr(mmi, lParam, true);
+                    handled = true;
+                }
+                catch { }
+            }
+            return IntPtr.Zero;
         }
 
         private void ToggleMaximize()
@@ -4283,13 +4550,13 @@ namespace iMShare
             if (_btnMax == null) return;
             if (WindowState == WindowState.Maximized)
             {
-                _btnMax.Content = UIStyles.CreateRestoreIcon(Brushes.White, 12);
+                _btnMax.Content = UIStyles.CreateRestoreIcon(Brushes.White, 11.5);
                 _btnMax.ToolTip = "Restore";
-                if (_mainGrid != null) _mainGrid.Margin = new Thickness(7);
+                if (_mainGrid != null) _mainGrid.Margin = new Thickness(0);
             }
             else if (WindowState == WindowState.Normal)
             {
-                _btnMax.Content = UIStyles.CreateMaxIcon(Brushes.White, 12);
+                _btnMax.Content = UIStyles.CreateMaxIcon(Brushes.White, 11.5);
                 _btnMax.ToolTip = "Maximize";
                 if (_mainGrid != null) _mainGrid.Margin = new Thickness(0);
             }
@@ -9344,6 +9611,7 @@ namespace iMShare
             Height = 310;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             FontFamily = UIStyles.GetModernFontFamily();
+            UIStyles.ApplyModernControlResources(this, Color.FromRgb(0, 210, 245));
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
@@ -9550,6 +9818,7 @@ namespace iMShare
         private CheckBox _chkCustomDir;
         private TextBox _txtDir;
         private Button _btnBrowse;
+        private Grid _gDir;
         private TextBox _txtRelayHost;
         private TextBox _txtRelayPass;
         private TextBlock _lblCrocVersion;
@@ -9563,8 +9832,144 @@ namespace iMShare
         private CheckBox _chkRenameConflict;
         private TextBlock _lblRelayHealth;
         private Button _btnReprobeRelays;
+        private TextBlock _lblRelaySummary;
+        private RotateTransform _relayChevronRotate;
+        private StackPanel _relayBody;
+        private bool _isRelayExpanded = false;
 
         private StackPanel _spTransfersView;
+
+        private Border CreateSectionCard(Thickness? margin = null)
+        {
+            return new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                Margin = margin ?? new Thickness(0, 0, 0, 10)
+            };
+        }
+
+        private Border CreateDivider()
+        {
+            return new Border
+            {
+                Height = 1,
+                Background = new SolidColorBrush(Color.FromArgb(16, 255, 255, 255)),
+                Margin = new Thickness(14, 0, 14, 0)
+            };
+        }
+
+        private void SetStatusLine(TextBlock lbl, string text, Color? fg = null)
+        {
+            if (lbl == null) return;
+            lbl.Text = text ?? "";
+            lbl.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+            if (fg.HasValue) lbl.Foreground = new SolidColorBrush(fg.Value);
+        }
+
+        private Border CreateToggleRow(string title, string subtitle, CheckBox toggle)
+        {
+            Grid row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(new TextBlock
+            {
+                Text = title,
+                Foreground = Brushes.White,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 12.5
+            });
+            if (!string.IsNullOrEmpty(subtitle))
+            {
+                left.Children.Add(new TextBlock
+                {
+                    Text = subtitle,
+                    Foreground = new SolidColorBrush(Color.FromRgb(142, 154, 178)),
+                    FontSize = 10.5,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(0, 1.5, 0, 0)
+                });
+            }
+
+            toggle.Content = null;
+            toggle.VerticalAlignment = VerticalAlignment.Center;
+            toggle.Margin = new Thickness(12, 0, 0, 0);
+
+            row.Children.Add(left);
+            Grid.SetColumn(left, 0);
+            row.Children.Add(toggle);
+            Grid.SetColumn(toggle, 1);
+
+            Border wrap = new Border
+            {
+                Background = Brushes.Transparent,
+                Padding = new Thickness(14, 10, 14, 10),
+                Child = row
+            };
+            wrap.MouseLeftButtonUp += (s, e) =>
+            {
+                if (!toggle.IsMouseOver)
+                {
+                    toggle.IsChecked = !(toggle.IsChecked == true);
+                }
+            };
+            return wrap;
+        }
+
+        private Border CreateActionRow(string title, string subtitleText, out TextBlock lblSub, out TextBlock lblStatus, Button actionBtn)
+        {
+            Grid row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(new TextBlock
+            {
+                Text = title,
+                Foreground = Brushes.White,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 12.5
+            });
+
+            lblSub = new TextBlock
+            {
+                Text = subtitleText ?? "",
+                Foreground = new SolidColorBrush(Color.FromRgb(142, 154, 178)),
+                FontSize = 10.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 1.5, 0, 0)
+            };
+            left.Children.Add(lblSub);
+
+            lblStatus = new TextBlock
+            {
+                Text = "",
+                Foreground = new SolidColorBrush(Color.FromRgb(125, 225, 245)),
+                FontSize = 10.5,
+                Visibility = Visibility.Collapsed,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            left.Children.Add(lblStatus);
+
+            actionBtn.VerticalAlignment = VerticalAlignment.Center;
+            actionBtn.Margin = new Thickness(12, 0, 0, 0);
+
+            row.Children.Add(left);
+            Grid.SetColumn(left, 0);
+            row.Children.Add(actionBtn);
+            Grid.SetColumn(actionBtn, 1);
+
+            return new Border
+            {
+                Padding = new Thickness(14, 10, 14, 10),
+                Child = row
+            };
+        }
 
         public SettingsDialog(SettingsService settingsService, string mode = "download", Action onBeforeAppExit = null)
         {
@@ -9573,17 +9978,19 @@ namespace iMShare
             _onBeforeAppExit = onBeforeAppExit;
             bool isUpload = _mode == "upload";
 
-            Color primaryColor = isUpload ? Color.FromRgb(168, 85, 247) : Color.FromRgb(0, 229, 255);
-            Color hoverColor = isUpload ? Color.FromArgb(90, 168, 85, 247) : Color.FromArgb(90, 0, 229, 255);
-            Color pressColor = isUpload ? Color.FromArgb(120, 168, 85, 247) : Color.FromArgb(120, 0, 229, 255);
+            Color primaryColor = isUpload ? Color.FromRgb(168, 85, 247) : Color.FromRgb(0, 210, 245);
+            Color hoverColor = isUpload ? Color.FromArgb(95, 168, 85, 247) : Color.FromArgb(95, 0, 210, 245);
+            Color pressColor = isUpload ? Color.FromArgb(135, 168, 85, 247) : Color.FromArgb(135, 0, 210, 245);
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
-            Width = 510;
-            Height = isUpload ? 595 : 620;
+            Width = 468;
+            SizeToContent = SizeToContent.Height;
+            MaxHeight = 610;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             FontFamily = UIStyles.GetModernFontFamily();
+            UIStyles.ApplyModernControlResources(this, primaryColor);
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
@@ -9594,239 +10001,272 @@ namespace iMShare
 
             Border mainBorder = new Border
             {
-                CornerRadius = new CornerRadius(12),
-                Background = new SolidColorBrush(Color.FromArgb(252, 17, 19, 24)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(65, primaryColor.R, primaryColor.G, primaryColor.B)),
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(248, 20, 22, 31)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
                 Margin = new Thickness(12),
-                Padding = new Thickness(18),
-                Effect = new DropShadowEffect { BlurRadius = 24, ShadowDepth = 4, Opacity = 0.6, Color = Colors.Black }
+                Padding = new Thickness(18, 14, 18, 16),
+                Effect = new DropShadowEffect { BlurRadius = 28, ShadowDepth = 6, Opacity = 0.72, Color = Colors.Black }
             };
             mainBorder.MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) DragMove(); };
 
             StackPanel sp = new StackPanel();
 
-            // Window Header
+            // Compact Native Header
+            Grid headerGrid = new Grid { Margin = new Thickness(2, 0, 0, 12) };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
             TextBlock lblTitle = new TextBlock
             {
-                Text = "Preferences & Settings",
+                Text = "Settings",
                 Foreground = Brushes.White,
-                FontWeight = FontWeights.Bold,
-                FontSize = 15,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 12)
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 15.5,
+                VerticalAlignment = VerticalAlignment.Center
             };
-            sp.Children.Add(lblTitle);
+            Button btnCloseTop = new Button
+            {
+                Content = UIStyles.CreateCloseIcon(new SolidColorBrush(Color.FromRgb(185, 198, 220)), 11),
+                Width = 28,
+                Height = 28,
+                ToolTip = "Close",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(45, 255, 255, 255), Colors.White, 7)
+            };
+            btnCloseTop.Click += (s, e) => { DialogResult = false; Close(); };
 
-            // Transfers & Relay Settings Container
-            _spTransfersView = new StackPanel { Visibility = Visibility.Visible };
+            headerGrid.Children.Add(lblTitle);
+            Grid.SetColumn(lblTitle, 0);
+            headerGrid.Children.Add(btnCloseTop);
+            Grid.SetColumn(btnCloseTop, 1);
+            sp.Children.Add(headerGrid);
+
+            _spTransfersView = new StackPanel();
+
+            // Section 1: Transfers
+            Border transfersCard = CreateSectionCard();
+            StackPanel spTransfers = new StackPanel();
 
             if (isUpload)
             {
-                Border codeCard = new Border
+                StackPanel spCode = new StackPanel { Margin = new Thickness(14, 11, 14, 11) };
+                spCode.Children.Add(new TextBlock
                 {
-                    CornerRadius = new CornerRadius(10),
-                    Background = new SolidColorBrush(Color.FromArgb(180, 28, 30, 38)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(50, 156, 106, 222)),
-                    BorderThickness = new Thickness(1),
-                    Padding = new Thickness(10),
-                    Margin = new Thickness(0, 0, 0, 8)
-                };
-                StackPanel spCode = new StackPanel();
-
-                TextBlock lblCodeHeader = new TextBlock
-                {
-                    Text = "Secret Transfer Code",
+                    Text = "Transfer Code",
                     Foreground = Brushes.White,
-                    FontWeight = FontWeights.Bold,
-                    FontSize = 12,
-                    Margin = new Thickness(0, 0, 0, 4)
-                };
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 12.5
+                });
+                spCode.Children.Add(new TextBlock
+                {
+                    Text = "Peers enter this code to download your files",
+                    Foreground = new SolidColorBrush(Color.FromRgb(142, 154, 178)),
+                    FontSize = 10.5,
+                    Margin = new Thickness(0, 1.5, 0, 8)
+                });
 
                 _txtSecretCode = new TextBox
                 {
                     Text = _settingsService.Settings.code ?? SettingsService.GenerateDefaultCode(),
                     Height = 32,
-                    FontSize = 13,
-                    Style = UIStyles.CreateRoundedTextBoxStyle(8),
-                    Margin = new Thickness(0, 0, 0, 4)
-                };
-                _txtSecretCode.TextChanged += (s, e) =>
-                {
-                    if (_txtSecretCode.Text.Contains(" "))
-                    {
-                        _txtSecretCode.Text = _txtSecretCode.Text.Replace(" ", "");
-                        _lblCodeError.Text = "No spaces allowed";
-                        return;
-                    }
-                    _lblCodeError.Text = (_txtSecretCode.Text.Length < 6) ? "Minimum 6 characters required" : "";
-                };
-
-                Grid gCodeSub = new Grid();
-                gCodeSub.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                gCodeSub.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-                TextBlock lblCodeDesc = new TextBlock
-                {
-                    Text = "Code receiver enters to download your files.",
-                    Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 160, 175)),
-                    FontSize = 10.5
+                    FontSize = 12.5,
+                    Style = UIStyles.CreateRoundedTextBoxStyle(8)
                 };
                 _lblCodeError = new TextBlock
                 {
                     Text = "",
                     Foreground = new SolidColorBrush(Color.FromRgb(255, 107, 107)),
                     FontSize = 10.5,
-                    FontWeight = FontWeights.Bold,
-                    HorizontalAlignment = HorizontalAlignment.Right
+                    FontWeight = FontWeights.SemiBold,
+                    Visibility = Visibility.Collapsed,
+                    Margin = new Thickness(0, 4, 0, 0)
+                };
+                _txtSecretCode.TextChanged += (s, e) =>
+                {
+                    if (_txtSecretCode.Text.Contains(" "))
+                    {
+                        _txtSecretCode.Text = _txtSecretCode.Text.Replace(" ", "");
+                        SetStatusLine(_lblCodeError, "No spaces allowed");
+                        return;
+                    }
+                    SetStatusLine(_lblCodeError, (_txtSecretCode.Text.Length < 6) ? "Minimum 6 characters required" : "");
                 };
 
-                gCodeSub.Children.Add(lblCodeDesc);
-                Grid.SetColumn(lblCodeDesc, 0);
-                gCodeSub.Children.Add(_lblCodeError);
-                Grid.SetColumn(_lblCodeError, 1);
-
-                spCode.Children.Add(lblCodeHeader);
                 spCode.Children.Add(_txtSecretCode);
-                spCode.Children.Add(gCodeSub);
-                codeCard.Child = spCode;
-                _spTransfersView.Children.Add(codeCard);
+                spCode.Children.Add(_lblCodeError);
+                spTransfers.Children.Add(spCode);
             }
             else
             {
-                Border dirCard = new Border
-                {
-                    CornerRadius = new CornerRadius(10),
-                    Background = new SolidColorBrush(Color.FromArgb(180, 28, 30, 38)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                    BorderThickness = new Thickness(1),
-                    Padding = new Thickness(10),
-                    Margin = new Thickness(0, 0, 0, 8)
-                };
-                StackPanel spDir = new StackPanel();
                 _chkCustomDir = new CheckBox
                 {
-                    Content = "Custom Download Location",
-                    IsChecked = _settingsService.Settings.use_custom_download_dir,
-                    Foreground = Brushes.White,
-                    FontWeight = FontWeights.Bold,
-                    FontSize = 12,
-                    Margin = new Thickness(0, 0, 0, 8)
+                    IsChecked = _settingsService.Settings.use_custom_download_dir
                 };
+                spTransfers.Children.Add(CreateToggleRow(
+                    "Custom Download Folder",
+                    "Override default Downloads and context path",
+                    _chkCustomDir));
 
-                Grid gDir = new Grid();
-                gDir.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                gDir.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) });
+                _gDir = new Grid
+                {
+                    Margin = new Thickness(14, 0, 14, 11),
+                    Opacity = (_chkCustomDir.IsChecked == true) ? 1.0 : 0.6
+                };
+                _gDir.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                _gDir.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 _txtDir = new TextBox
                 {
                     Text = _settingsService.Settings.custom_download_dir ?? "",
                     IsReadOnly = true,
-                    Height = 30,
-                    Style = UIStyles.CreateRoundedTextBoxStyle(8),
+                    Height = 29,
+                    FontSize = 11.5,
+                    ToolTip = "Custom download destination path",
+                    Style = UIStyles.CreateRoundedTextBoxStyle(7),
                     Margin = new Thickness(0, 0, 6, 0)
                 };
                 _btnBrowse = new Button
                 {
                     Content = "Browse",
-                    Height = 30,
+                    Height = 29,
+                    MinWidth = 70,
+                    Padding = new Thickness(12, 0, 12, 0),
                     FontSize = 11,
-                    Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 0, 180, 216), Color.FromArgb(70, 0, 180, 216), Color.FromArgb(100, 0, 180, 216), Color.FromRgb(0, 180, 216), 15)
+                    Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Color.FromArgb(65, 255, 255, 255), Colors.White, 7)
                 };
                 _btnBrowse.Click += (s, e) =>
                 {
                     var fbd = new System.Windows.Forms.FolderBrowserDialog { Description = "Select Download Directory" };
-                    if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK) _txtDir.Text = fbd.SelectedPath;
+                    if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                    {
+                        _txtDir.Text = fbd.SelectedPath;
+                        _chkCustomDir.IsChecked = true;
+                    }
                 };
-                UIStyles.AttachHoverGlow(_btnBrowse, Color.FromRgb(0, 180, 216), 6, 16, 0.3, 0.85);
+                _chkCustomDir.Checked += (s, e) => { if (_gDir != null) _gDir.Opacity = 1.0; };
+                _chkCustomDir.Unchecked += (s, e) => { if (_gDir != null) _gDir.Opacity = 0.6; };
 
-                gDir.Children.Add(_txtDir);
+                _gDir.Children.Add(_txtDir);
                 Grid.SetColumn(_txtDir, 0);
-                gDir.Children.Add(_btnBrowse);
+                _gDir.Children.Add(_btnBrowse);
                 Grid.SetColumn(_btnBrowse, 1);
 
-                spDir.Children.Add(_chkCustomDir);
-                spDir.Children.Add(gDir);
+                spTransfers.Children.Add(_gDir);
+                spTransfers.Children.Add(CreateDivider());
+
                 _chkRenameConflict = new CheckBox
                 {
-                    Content = "Auto-rename existing files instead of overwriting",
-                    IsChecked = string.Equals(_settingsService.Settings.download_conflict_policy, "rename", StringComparison.OrdinalIgnoreCase),
-                    Foreground = new SolidColorBrush(Color.FromRgb(215, 225, 240)),
-                    FontSize = 11,
-                    Margin = new Thickness(0, 8, 0, 0)
+                    IsChecked = string.Equals(_settingsService.Settings.download_conflict_policy, "rename", StringComparison.OrdinalIgnoreCase)
                 };
-                spDir.Children.Add(_chkRenameConflict);
-                dirCard.Child = spDir;
-                _spTransfersView.Children.Add(dirCard);
+                spTransfers.Children.Add(CreateToggleRow(
+                    "Rename Existing Files",
+                    "Keep both copies instead of overwriting",
+                    _chkRenameConflict));
             }
+            transfersCard.Child = spTransfers;
+            _spTransfersView.Children.Add(transfersCard);
 
-            Border relayCard = new Border
+            // Section 2: Custom Relay & Health (Collapsed by Default)
+            Border relayCard = CreateSectionCard();
+            StackPanel spRelayRoot = new StackPanel();
+
+            string currentRelayHost = (_settingsService.Settings.custom_relay_server ?? "").Trim();
+            Border relayHeader = new Border
             {
+                Background = Brushes.Transparent,
+                Padding = new Thickness(14, 10, 14, 10),
                 CornerRadius = new CornerRadius(10),
-                Background = new SolidColorBrush(Color.FromArgb(180, 28, 30, 38)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10),
-                Margin = new Thickness(0, 0, 0, 8)
+                Cursor = Cursors.Hand
             };
-            StackPanel spRelay = new StackPanel();
-            TextBlock lblRelay = new TextBlock { Text = "Custom Relay Server (Optional)", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 0, 0, 6) };
+            relayHeader.MouseEnter += (s, e) => relayHeader.Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255));
+            relayHeader.MouseLeave += (s, e) => relayHeader.Background = Brushes.Transparent;
 
-            Grid gRelay1 = new Grid { Margin = new Thickness(0, 0, 0, 4) };
-            gRelay1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
+            Grid gRelayHeader = new Grid();
+            gRelayHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gRelayHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel spRelayHdrText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            spRelayHdrText.Children.Add(new TextBlock
+            {
+                Text = "Custom Relay & Health",
+                Foreground = Brushes.White,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 12.5
+            });
+            _lblRelaySummary = new TextBlock
+            {
+                Text = string.IsNullOrEmpty(currentRelayHost) ? "Default public relays (auto)" : ("Custom: " + currentRelayHost),
+                Foreground = new SolidColorBrush(Color.FromRgb(142, 154, 178)),
+                FontSize = 10.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 1.5, 0, 0)
+            };
+            spRelayHdrText.Children.Add(_lblRelaySummary);
+
+            FrameworkElement chevronIcon = UIStyles.CreateChevronRightIcon(new SolidColorBrush(Color.FromRgb(170, 184, 210)), 11);
+            _relayChevronRotate = new RotateTransform(0);
+            chevronIcon.RenderTransformOrigin = new Point(0.5, 0.5);
+            chevronIcon.RenderTransform = _relayChevronRotate;
+            chevronIcon.VerticalAlignment = VerticalAlignment.Center;
+            chevronIcon.Margin = new Thickness(10, 0, 2, 0);
+
+            gRelayHeader.Children.Add(spRelayHdrText);
+            Grid.SetColumn(spRelayHdrText, 0);
+            gRelayHeader.Children.Add(chevronIcon);
+            Grid.SetColumn(chevronIcon, 1);
+            relayHeader.Child = gRelayHeader;
+
+            _relayBody = new StackPanel { Visibility = Visibility.Collapsed };
+            _relayBody.Children.Add(CreateDivider());
+
+            StackPanel spRelayInner = new StackPanel { Margin = new Thickness(14, 10, 14, 12) };
+
+            Grid gRelay1 = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            gRelay1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
             gRelay1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            TextBlock lblHost = new TextBlock { Text = "Host:Port", Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 160, 175)), VerticalAlignment = VerticalAlignment.Center, FontSize = 11 };
-            _txtRelayHost = new TextBox { Text = _settingsService.Settings.custom_relay_server ?? "", Height = 28, Style = UIStyles.CreateRoundedTextBoxStyle(6) };
+            TextBlock lblHost = new TextBlock { Text = "Host:Port", Foreground = new SolidColorBrush(Color.FromRgb(152, 166, 192)), VerticalAlignment = VerticalAlignment.Center, FontSize = 11 };
+            _txtRelayHost = new TextBox { Text = _settingsService.Settings.custom_relay_server ?? "", Height = 28, FontSize = 11.5, Style = UIStyles.CreateRoundedTextBoxStyle(7) };
+            _txtRelayHost.TextChanged += (s, e) =>
+            {
+                string val = (_txtRelayHost.Text ?? "").Trim();
+                _lblRelaySummary.Text = string.IsNullOrEmpty(val) ? "Default public relays (auto)" : ("Custom: " + val);
+            };
             gRelay1.Children.Add(lblHost);
             Grid.SetColumn(lblHost, 0);
             gRelay1.Children.Add(_txtRelayHost);
             Grid.SetColumn(_txtRelayHost, 1);
 
             Grid gRelay2 = new Grid();
-            gRelay2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
+            gRelay2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
             gRelay2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            TextBlock lblPass = new TextBlock { Text = "Password", Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 160, 175)), VerticalAlignment = VerticalAlignment.Center, FontSize = 11 };
-            _txtRelayPass = new TextBox { Text = _settingsService.Settings.custom_relay_password ?? "", Height = 28, Style = UIStyles.CreateRoundedTextBoxStyle(6) };
+            TextBlock lblPass = new TextBlock { Text = "Password", Foreground = new SolidColorBrush(Color.FromRgb(152, 166, 192)), VerticalAlignment = VerticalAlignment.Center, FontSize = 11 };
+            _txtRelayPass = new TextBox { Text = _settingsService.Settings.custom_relay_password ?? "", Height = 28, FontSize = 11.5, Style = UIStyles.CreateRoundedTextBoxStyle(7) };
             gRelay2.Children.Add(lblPass);
             Grid.SetColumn(lblPass, 0);
             gRelay2.Children.Add(_txtRelayPass);
             Grid.SetColumn(_txtRelayPass, 1);
 
-            spRelay.Children.Add(lblRelay);
-            spRelay.Children.Add(gRelay1);
-            spRelay.Children.Add(gRelay2);
+            Grid gHealthBar = new Grid { Margin = new Thickness(0, 10, 0, 6) };
+            gHealthBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gHealthBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            Grid gRelayHealth = new Grid { Margin = new Thickness(0, 8, 0, 0) };
-            gRelayHealth.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            gRelayHealth.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(86) });
-
-            StackPanel spHealth = new StackPanel();
             TextBlock lblHealthTitle = new TextBlock
             {
                 Text = "Public Relay Health",
-                Foreground = new SolidColorBrush(Color.FromArgb(200, 195, 210, 230)),
+                Foreground = new SolidColorBrush(Color.FromRgb(198, 212, 232)),
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 10.5,
-                Margin = new Thickness(0, 0, 0, 2)
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
             };
-            _lblRelayHealth = new TextBlock
-            {
-                Text = CrocProcessManager.GetFormattedRelayHealth(),
-                Foreground = new SolidColorBrush(Color.FromRgb(148, 220, 190)),
-                FontFamily = new FontFamily("Consolas, Courier New"),
-                FontSize = 10,
-                TextWrapping = TextWrapping.Wrap
-            };
-            spHealth.Children.Add(lblHealthTitle);
-            spHealth.Children.Add(_lblRelayHealth);
-
             _btnReprobeRelays = new Button
             {
                 Content = "Re-probe",
-                Height = 26,
+                Height = 24,
+                MinWidth = 68,
+                Padding = new Thickness(10, 0, 10, 0),
                 FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Top,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, primaryColor.R, primaryColor.G, primaryColor.B), hoverColor, pressColor, primaryColor, 13)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Color.FromArgb(65, 255, 255, 255), Colors.White, 6)
             };
             _btnReprobeRelays.Click += (s, e) =>
             {
@@ -9846,105 +10286,108 @@ namespace iMShare
                     catch { }
                 });
             };
-            UIStyles.AttachHoverGlow(_btnReprobeRelays, primaryColor, 4, 12, 0.3, 0.8);
-
-            gRelayHealth.Children.Add(spHealth);
-            Grid.SetColumn(spHealth, 0);
-            gRelayHealth.Children.Add(_btnReprobeRelays);
+            gHealthBar.Children.Add(lblHealthTitle);
+            Grid.SetColumn(lblHealthTitle, 0);
+            gHealthBar.Children.Add(_btnReprobeRelays);
             Grid.SetColumn(_btnReprobeRelays, 1);
-            spRelay.Children.Add(gRelayHealth);
 
-            relayCard.Child = spRelay;
+            _lblRelayHealth = new TextBlock
+            {
+                Text = CrocProcessManager.GetFormattedRelayHealth(),
+                Foreground = new SolidColorBrush(Color.FromRgb(148, 220, 190)),
+                FontFamily = new FontFamily("Consolas, Courier New"),
+                FontSize = 10,
+                TextWrapping = TextWrapping.Wrap
+            };
+            Border healthBox = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                Background = new SolidColorBrush(Color.FromArgb(55, 0, 0, 0)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(9, 7, 9, 7),
+                Child = _lblRelayHealth
+            };
+
+            spRelayInner.Children.Add(gRelay1);
+            spRelayInner.Children.Add(gRelay2);
+            spRelayInner.Children.Add(gHealthBar);
+            spRelayInner.Children.Add(healthBox);
+            _relayBody.Children.Add(spRelayInner);
+
+            relayHeader.MouseLeftButtonUp += (s, e) =>
+            {
+                _isRelayExpanded = !_isRelayExpanded;
+                _relayBody.Visibility = _isRelayExpanded ? Visibility.Visible : Visibility.Collapsed;
+                _relayChevronRotate.Angle = _isRelayExpanded ? 90 : 0;
+            };
+
+            spRelayRoot.Children.Add(relayHeader);
+            spRelayRoot.Children.Add(_relayBody);
+            relayCard.Child = spRelayRoot;
             _spTransfersView.Children.Add(relayCard);
 
-            Border crocCard = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = new SolidColorBrush(Color.FromArgb(180, 28, 30, 38)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10),
-                Margin = new Thickness(0, 0, 0, 8)
-            };
-            Grid gCroc = new Grid();
-            gCroc.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            gCroc.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
-
-            StackPanel spCrocInfo = new StackPanel();
-            TextBlock lblCrocTitle = new TextBlock { Text = "Core Engine", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 0, 0, 2) };
-            _lblCrocVersion = new TextBlock { Text = "Version: " + CrocInstallerService.GetInstalledCrocVersion(), Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 160, 175)), FontSize = 11, Margin = new Thickness(0, 0, 0, 2) };
-            _lblCrocStatus = new TextBlock { Text = "", Foreground = new SolidColorBrush(primaryColor), FontSize = 10.5 };
-            spCrocInfo.Children.Add(lblCrocTitle);
-            spCrocInfo.Children.Add(_lblCrocVersion);
-            spCrocInfo.Children.Add(_lblCrocStatus);
+            // Section 3: Updates & Diagnostics
+            Border systemCard = CreateSectionCard(new Thickness(0));
+            StackPanel spSystem = new StackPanel();
 
             _btnUpdateCroc = new Button
             {
                 Content = "Update",
-                Height = 32,
-                FontSize = 11.5,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, primaryColor.R, primaryColor.G, primaryColor.B), hoverColor, pressColor, primaryColor, 16)
+                Height = 28,
+                MinWidth = 74,
+                Padding = new Thickness(12, 0, 12, 0),
+                FontSize = 11,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Color.FromArgb(65, 255, 255, 255), Colors.White, 7)
             };
+            spSystem.Children.Add(CreateActionRow(
+                "Core Engine",
+                "Version: " + CrocInstallerService.GetInstalledCrocVersion(),
+                out _lblCrocVersion,
+                out _lblCrocStatus,
+                _btnUpdateCroc));
+
             _btnUpdateCroc.Click += (s, e) =>
             {
                 _btnUpdateCroc.IsEnabled = false;
-                _lblCrocStatus.Text = "Checking latest release...";
+                SetStatusLine(_lblCrocStatus, "Checking latest release...", primaryColor);
 
                 CrocInstallerService.EnsureCrocInstalledAsync(
-                    msg => { Dispatcher.Invoke(new Action(delegate { _lblCrocStatus.Text = msg; })); },
+                    msg => { Dispatcher.Invoke(new Action(delegate { SetStatusLine(_lblCrocStatus, msg, primaryColor); })); },
                     ok =>
                     {
                         Dispatcher.Invoke(new Action(delegate
                         {
                             _btnUpdateCroc.IsEnabled = true;
                             _lblCrocVersion.Text = "Version: " + CrocInstallerService.GetInstalledCrocVersion();
-                            _lblCrocStatus.Text = ok ? "Engine up to date (active transfers auto-sync)!" : "Update failed.";
+                            SetStatusLine(_lblCrocStatus, ok ? "Engine up to date!" : "Update failed.", ok ? Color.FromRgb(74, 222, 128) : Color.FromRgb(255, 107, 107));
                         }));
                     }
                 );
             };
-            UIStyles.AttachHoverGlow(_btnUpdateCroc, primaryColor, 6, 16, 0.3, 0.85);
 
-            gCroc.Children.Add(spCrocInfo);
-            Grid.SetColumn(spCrocInfo, 0);
-            gCroc.Children.Add(_btnUpdateCroc);
-            Grid.SetColumn(_btnUpdateCroc, 1);
-            crocCard.Child = gCroc;
-            _spTransfersView.Children.Add(crocCard);
-
-            Border appUpdateCard = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = new SolidColorBrush(Color.FromArgb(180, 28, 30, 38)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(50, 74, 222, 128)),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10),
-                Margin = new Thickness(0, 0, 0, 8)
-            };
-            Grid gAppUp = new Grid();
-            gAppUp.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            gAppUp.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
-
-            StackPanel spAppInfo = new StackPanel();
-            TextBlock lblAppTitle = new TextBlock { Text = "iMShare App (Beta)", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 0, 0, 2) };
-            _lblAppVersion = new TextBlock { Text = "Build: " + AppUpdaterService.CurrentVersion, Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 160, 175)), FontSize = 11, Margin = new Thickness(0, 0, 0, 2) };
-            _lblAppUpdateStatus = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128)), FontSize = 10.5 };
-            spAppInfo.Children.Add(lblAppTitle);
-            spAppInfo.Children.Add(_lblAppVersion);
-            spAppInfo.Children.Add(_lblAppUpdateStatus);
+            spSystem.Children.Add(CreateDivider());
 
             _btnUpdateApp = new Button
             {
-                Content = "Update App",
-                Height = 32,
-                FontSize = 11.5,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 34, 197, 94), Color.FromArgb(75, 34, 197, 94), Color.FromArgb(115, 34, 197, 94), Color.FromRgb(74, 222, 128), 16)
+                Content = "Update",
+                Height = 28,
+                MinWidth = 74,
+                Padding = new Thickness(12, 0, 12, 0),
+                FontSize = 11,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(36, 34, 197, 94), Color.FromArgb(68, 34, 197, 94), Color.FromArgb(100, 34, 197, 94), Color.FromRgb(95, 232, 145), 7)
             };
+            spSystem.Children.Add(CreateActionRow(
+                "iMShare App",
+                "Build: " + AppUpdaterService.CurrentVersion,
+                out _lblAppVersion,
+                out _lblAppUpdateStatus,
+                _btnUpdateApp));
+
             _btnUpdateApp.Click += (s, e) =>
             {
                 _btnUpdateApp.IsEnabled = false;
-                _lblAppUpdateStatus.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
-                _lblAppUpdateStatus.Text = "Checking iMShare-Beta releases...";
+                SetStatusLine(_lblAppUpdateStatus, "Checking iMShare-Beta releases...", Color.FromRgb(74, 222, 128));
 
                 AppUpdaterService.CheckForUpdateAsync(info =>
                 {
@@ -9953,126 +10396,105 @@ namespace iMShare
                         if (info == null || !string.IsNullOrEmpty(info.ErrorMessage))
                         {
                             _btnUpdateApp.IsEnabled = true;
-                            _lblAppUpdateStatus.Foreground = new SolidColorBrush(Color.FromRgb(255, 107, 107));
-                            _lblAppUpdateStatus.Text = info != null ? info.ErrorMessage : "Check failed.";
+                            SetStatusLine(_lblAppUpdateStatus, info != null ? info.ErrorMessage : "Check failed.", Color.FromRgb(255, 107, 107));
                             return;
                         }
 
                         if (!info.IsUpdateAvailable)
                         {
                             _btnUpdateApp.IsEnabled = true;
-                            _lblAppUpdateStatus.Text = "Up to date (" + info.Tag + ")";
+                            SetStatusLine(_lblAppUpdateStatus, "Up to date (" + info.Tag + ")", Color.FromRgb(74, 222, 128));
                             return;
                         }
 
-                        _lblAppUpdateStatus.Text = "Downloading " + info.Tag + "...";
+                        SetStatusLine(_lblAppUpdateStatus, "Downloading " + info.Tag + "...", Color.FromRgb(74, 222, 128));
                         AppUpdaterService.DownloadAndApplyUpdateAsync(
                             info,
-                            msg => { Dispatcher.BeginInvoke(new Action(delegate { _lblAppUpdateStatus.Text = msg; })); },
-                            pct => { Dispatcher.BeginInvoke(new Action(delegate { _lblAppUpdateStatus.Text = string.Format("Downloading {0} ({1}%)...", info.Tag, pct); })); },
+                            msg => { Dispatcher.BeginInvoke(new Action(delegate { SetStatusLine(_lblAppUpdateStatus, msg); })); },
+                            pct => { Dispatcher.BeginInvoke(new Action(delegate { SetStatusLine(_lblAppUpdateStatus, string.Format("Downloading {0} ({1}%)...", info.Tag, pct)); })); },
                             _onBeforeAppExit,
                             err =>
                             {
                                 Dispatcher.BeginInvoke(new Action(delegate
                                 {
                                     _btnUpdateApp.IsEnabled = true;
-                                    _lblAppUpdateStatus.Foreground = new SolidColorBrush(Color.FromRgb(255, 107, 107));
-                                    _lblAppUpdateStatus.Text = "Failed: " + err;
+                                    SetStatusLine(_lblAppUpdateStatus, "Failed: " + err, Color.FromRgb(255, 107, 107));
                                 }));
                             }
                         );
                     }));
                 });
             };
-            UIStyles.AttachHoverGlow(_btnUpdateApp, Color.FromRgb(74, 222, 128), 6, 16, 0.3, 0.85);
 
-            gAppUp.Children.Add(spAppInfo);
-            Grid.SetColumn(spAppInfo, 0);
-            gAppUp.Children.Add(_btnUpdateApp);
-            Grid.SetColumn(_btnUpdateApp, 1);
-            appUpdateCard.Child = gAppUp;
-            _spTransfersView.Children.Add(appUpdateCard);
+            spSystem.Children.Add(CreateDivider());
 
-            Border debugCard = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = new SolidColorBrush(Color.FromArgb(180, 28, 30, 38)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10),
-                Margin = new Thickness(0, 0, 0, 10)
-            };
-            Grid gDebug = new Grid();
-            gDebug.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            gDebug.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
-
-            StackPanel spDebugInfo = new StackPanel();
-            TextBlock lblDebugTitle = new TextBlock { Text = "Diagnostics & Logs", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 0, 0, 2) };
-            TextBlock lblDebugDesc = new TextBlock { Text = "Inspect real-time transfer output & errors", Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 160, 175)), FontSize = 11 };
             _chkAutoTelemetry = new CheckBox
             {
-                Content = "Auto-upload session diagnostics (Beta)",
-                IsChecked = _settingsService.Settings.auto_upload_diagnostics,
-                Foreground = new SolidColorBrush(Color.FromRgb(200, 215, 235)),
-                FontSize = 10.5,
-                Margin = new Thickness(0, 6, 0, 0)
+                IsChecked = _settingsService.Settings.auto_upload_diagnostics
             };
-            spDebugInfo.Children.Add(lblDebugTitle);
-            spDebugInfo.Children.Add(lblDebugDesc);
-            spDebugInfo.Children.Add(_chkAutoTelemetry);
+            spSystem.Children.Add(CreateToggleRow(
+                "Auto-upload Diagnostics",
+                "Send anonymized transfer logs (Beta)",
+                _chkAutoTelemetry));
+
+            spSystem.Children.Add(CreateDivider());
 
             Button btnOpenLogs = new Button
             {
-                Content = "View Logs",
-                Height = 32,
-                FontSize = 11.5,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(70, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 16)
+                Content = "View",
+                Height = 28,
+                MinWidth = 74,
+                Padding = new Thickness(12, 0, 12, 0),
+                FontSize = 11,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Color.FromArgb(65, 255, 255, 255), Colors.White, 7)
             };
             btnOpenLogs.Click += (s, e) =>
             {
                 var dlg = new DebugLogDialog { Owner = this };
                 dlg.ShowDialog();
             };
-            UIStyles.AttachHoverGlow(btnOpenLogs, Color.FromArgb(140, 255, 255, 255), 6, 16, 0.3, 0.85);
+            TextBlock lblLogsSubDummy, lblLogsStatusDummy;
+            spSystem.Children.Add(CreateActionRow(
+                "Process Logs",
+                "Inspect real-time croc output & errors",
+                out lblLogsSubDummy,
+                out lblLogsStatusDummy,
+                btnOpenLogs));
 
-            gDebug.Children.Add(spDebugInfo);
-            Grid.SetColumn(spDebugInfo, 0);
-            gDebug.Children.Add(btnOpenLogs);
-            Grid.SetColumn(btnOpenLogs, 1);
-            debugCard.Child = gDebug;
-            _spTransfersView.Children.Add(debugCard);
+            systemCard.Child = spSystem;
+            _spTransfersView.Children.Add(systemCard);
 
             ScrollViewer svSettings = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                MaxHeight = 460,
-                Margin = new Thickness(0, 0, 0, 8),
+                MaxHeight = 435,
+                Margin = new Thickness(0, 0, 0, 14),
+                Style = UIStyles.CreateModernScrollViewerStyle(primaryColor),
                 Content = _spTransfersView
             };
             sp.Children.Add(svSettings);
 
-            // Bottom Buttons
-            StackPanel spBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            // Clean Footer Actions
+            StackPanel spBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
             Button btnCancel = new Button
             {
                 Content = "Cancel",
-                Width = 100,
-                Height = 34,
-                Margin = new Thickness(0, 0, 12, 0),
+                Width = 84,
+                Height = 32,
+                Margin = new Thickness(0, 0, 8, 0),
                 FontSize = 12,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(30, 255, 255, 255), Color.FromArgb(50, 255, 255, 255), Color.FromArgb(70, 255, 255, 255), Colors.White, 17)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(38, 255, 255, 255), Color.FromArgb(56, 255, 255, 255), Color.FromRgb(220, 228, 240), 8)
             };
             btnCancel.Click += (s, e) => { DialogResult = false; Close(); };
-            UIStyles.AttachHoverGlow(btnCancel, Color.FromArgb(120, 255, 255, 255), 6, 16, 0.3, 0.85);
 
             Button btnSave = new Button
             {
                 Content = "Save",
-                Width = 110,
-                Height = 34,
+                Width = 92,
+                Height = 32,
                 FontSize = 12,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(50, primaryColor.R, primaryColor.G, primaryColor.B), hoverColor, pressColor, primaryColor, 17)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(52, primaryColor.R, primaryColor.G, primaryColor.B), hoverColor, pressColor, Colors.White, 8)
             };
             btnSave.Click += (s, e) =>
             {
@@ -10081,7 +10503,7 @@ namespace iMShare
                     string codeVal = _txtSecretCode.Text.Trim();
                     if (codeVal.Length < 6)
                     {
-                        _lblCodeError.Text = "Minimum 6 characters required";
+                        SetStatusLine(_lblCodeError, "Minimum 6 characters required");
                         return;
                     }
                     _settingsService.Settings.code = codeVal;
@@ -10110,7 +10532,7 @@ namespace iMShare
                 DialogResult = true;
                 Close();
             };
-            UIStyles.AttachHoverGlow(btnSave, primaryColor, 8, 20, 0.4, 0.9);
+            UIStyles.AttachHoverGlow(btnSave, primaryColor, 6, 16, 0.3, 0.75);
 
             spBtns.Children.Add(btnCancel);
             spBtns.Children.Add(btnSave);
@@ -10134,6 +10556,7 @@ namespace iMShare
             Height = 440;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             FontFamily = UIStyles.GetModernFontFamily();
+            UIStyles.ApplyModernControlResources(this, Color.FromRgb(0, 210, 245));
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
@@ -10304,6 +10727,7 @@ namespace iMShare
             Height = 420;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             FontFamily = UIStyles.GetModernFontFamily();
+            UIStyles.ApplyModernControlResources(this, Color.FromRgb(0, 210, 245));
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;

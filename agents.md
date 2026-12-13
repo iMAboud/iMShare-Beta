@@ -123,7 +123,8 @@ dev/
 
 ### `UIStyles`
 - `GetModernFontFamily()` / `EnsureGoogleFontCachedAsync()` — Loads rounded Google Font `Plus Jakarta Sans` from OS or `%LOCALAPPDATA%\iMShare\fonts\PlusJakartaSans.ttf` (fallback: `Outfit, Segoe UI Variable Display, Segoe UI`).
-- `CreateBrandMarkIcon`, `CreateCloseIcon`, `CreateMaxIcon`, `CreateRestoreIcon`, `CreateMinIcon`, `CreateClearIcon`, `CreateSettingsIcon`, `CreateDownloadIcon`, `CreateUploadIcon`, `CreateUploadCloudHeroIcon`, `CreateCopyIcon`, `CreateGitHubIcon` — Pure WPF hairline SVG geometry icons.
+- `CreateBrandMarkIcon`, `CreateCloseIcon`, `CreateChevronRightIcon`, `CreateMaxIcon`, `CreateRestoreIcon`, `CreateMinIcon`, `CreateClearIcon`, `CreateSettingsIcon`, `CreateDownloadIcon`, `CreateUploadIcon`, `CreateUploadCloudHeroIcon`, `CreateCopyIcon`, `CreateGitHubIcon` — Pure WPF hairline SVG geometry icons.
+- `CreateFadeCaptionButtonStyle`, `CreateModernScrollBarStyle`, `CreateModernScrollViewerStyle`, `CreateModernCheckBoxStyle`, `ApplyModernControlResources` — Top-edge colored caption bars with hover fade-in icons, 5px rounded pill scrollbars, and non-square Fluent pill toggle switches.
 - `AttachHoverGlow(element, color, baseRadius, hoverRadius, baseOpacity, hoverOpacity)`: Reusable mouse enter/leave glow animation engine.
 
 ---
@@ -131,11 +132,11 @@ dev/
 ## UI System (Programmatic WPF)
 
 ### `MainWindow`
-- Dimensions: `760x640` (Min: `640x550`), native Windows 11 DWM Mica Alt backdrop (`NativeMethods.EnableWindows11MicaBackdrop`, `WindowChrome`, `AllowsTransparency = false`, `WindowStyle.SingleBorderWindow`, translucent `#9413151D` root tint, `mainGrid.Margin = 7` when maximized), `TextFormattingMode.Ideal`, `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload.
+- Dimensions: `760x640` (Min: `640x550`), unified Win11 dark frame (`WindowStyle.None`, `AllowsTransparency = false`, `WindowChrome`, `NativeMethods.ConfigureUnifiedWin11Frame` locking focused & unfocused shade/border identically, `WM_GETMINMAXINFO` taskbar-safe maximize, uniform `#151822` base), `TextFormattingMode.Ideal`, `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload.
 - **Minimal 3-Zone Header**:
   - Left: `CreateBrandMarkIcon(20)` + `iMShare` + quiet `beta-X` pill + icon-only GitHub button
   - Center: Grouped segmented pill navigation (`_tabDownload` | `_tabUpload`)
-  - Right: Conditional `Update` pill, minimal status pill (`_statusDot` + `_lblTitleStatus`, `_lblStatusSignal` hidden when idle), `Settings` cog, native `— □ ×` SVG caption buttons
+  - Right: Conditional `Update` pill, minimal status pill (`_statusDot` + `_lblTitleStatus`, `_lblStatusSignal` hidden when idle), `Settings` cog, top-edge blue/purple/red caption bars (`CreateFadeCaptionButtonStyle`, icon hidden at rest and fades in/out on hover)
 - **Download View (Overlap-Free Orbit & Progressive Disclosure)**:
   - Top Utility Strip: Compact clickable `[📁 Target]` destination pill (Column 0), non-overlapping `_downloadSuccessCard` toast in Column 1 (`MaxWidth = 340`), and conditional live speed/ETA (Column 2)
   - Radial Orbit Ring: Compact `"Receive"` + `212x42` code pill inside dashed `_orbitCanvas` with `minCenterClearance` overlap-proof radial math, dynamic friend nodes (live sending dot + `Copy Code`), and `+` node
@@ -150,7 +151,7 @@ dev/
 ## Dialogs & Modals
 
 - **`SecretCodeDialog`**: Compact Win11 dark modal with `Plus Jakarta Sans` typography for initial transfer code configuration.
-- **`SettingsDialog`**: Single-view File Sharing settings (`Secret Code` / `Download Directory`, existing file conflict policy `--overwrite` vs `--rename`, `Custom Relay`, live `Public Relay Health` RTT list + `Re-probe`, `Core Engine Update`, `App Beta Update`, `Diagnostics & View Logs`, and `Auto-upload session diagnostics`).
+- **`SettingsDialog`**: Minimalist grouped Win11 settings modal (`Secret Code` / `Custom Download Folder` + conflict policy `--overwrite` vs `--rename` via capsule toggle switches, `Custom Relay & Health` collapsed by default, `Core Engine Update`, `iMShare App Update`, `Auto-upload Diagnostics` toggle, `Process Logs` viewer, and slim 5px rounded pill scrollbar).
 - **`DebugLogDialog`**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons.
 - **`FriendDialog`**: Add / Edit contact modal with avatar preview picker and pill action buttons.
 

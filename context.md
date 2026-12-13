@@ -39,15 +39,15 @@
 | Fast Peer Handshake, Fluent Win11 Polish & Automated D1 Session Telemetry | Done | Fixed `_receiverNudgeRestart` dead-strategy loop bug, added `?since=60s` WebSocket replay + 1.6s pre-spawn wait + startup relay RTT pre-warm + 2s heartbeats, refined Windows 11 Fluent window/card/caption surfaces, removed Screen Share/Remote Control/Chat to focus cleanly on single-column file sharing (`720x620`), and added automated paired `sender`/`receiver` session telemetry to Cloudflare D1 (`imshare-telemetry`) |
 | File-Sharing QoL Pack | Done | Added drop-anywhere auto-switch (`_rootBorder.AllowDrop`), Windows taskbar progress (`TaskbarItemInfo`), compression before/after savings delta, elapsed transfer duration + clickable `Open Folder` banner, Fluent Recent Transfers cards with single-click Open Folder & context menu, live friend orbit sending indicator (`ntfy` signal poll) & `Copy Code`, download conflict policy (`--overwrite` vs `--rename`), and `SettingsDialog` Public Relay Health + `Re-probe` |
 | Right-Click Path Fix, Clickable Drop Zone & UI Polish | Done | Fixed `_explicitDownloadDir` priority over Settings custom dir and preserved launch path across `AppUpdaterService` relaunches; added web-redirect updater fallback on GitHub 403 rate limits; removed Upload button and made gradient dashed Transfer Queue box a clickable hero browse/drop target (`CreateUploadCloudHeroIcon`); upgraded typography to `TextFormattingMode.Ideal` (`760x650`) and modernized Fluent SVG caption/action icons |
-| 2027 Windows 11 Native Minimalist UI Overhaul | Done | Switched to Win11 DWM Mica Alt (`WindowChrome` + `NativeMethods.EnableWindows11MicaBackdrop`), `Plus Jakarta Sans` font (`UIStyles.GetModernFontFamily()` / `EnsureGoogleFontCachedAsync`), minimal 3-zone header with segmented `_tabDownload` / `_tabUpload` pill, icon-only Code copy pill, grouped utility capsule (`Zip`, conditional `Merge` / `Clear`), progressive disclosure hiding idle cards/queues/bars/empty trays, overlap-safe orbit clearance (`minCenterClearance`), Column-1 `_downloadSuccessCard` toast, and `iMShare.nss` (`Download Here` / `Download`) |
+| 2027 Windows 11 Native Minimalist UI Overhaul | Done | Switched to unified non-flicker dark frame (`WindowChrome` + `ConfigureUnifiedWin11Frame` locked focus/unfocus shade + `HasWS_CAPTION=False`), top-edge blue/purple/red fading caption bars (`CreateFadeCaptionButtonStyle` fade in/out on hover), `Plus Jakarta Sans` font, minimal 3-zone header with segmented `_tabDownload` / `_tabUpload` pill, icon-only Code copy pill, grouped utility capsule, progressive disclosure, overlap-safe orbit clearance (`minCenterClearance`), Column-1 `_downloadSuccessCard` toast, modernized `SettingsDialog` (collapsed Custom Relay & Health by default, Fluent pill toggles `CreateModernCheckBoxStyle`, slim 5px rounded pill scrollbars `CreateModernScrollBarStyle`), and updated `iMShare.nss` |
 
 ---
 
 ## Architecture Summary
 
-Single file: `iMShare.cs` (10518 lines)
+Single file: `iMShare.cs`
 - No XAML — all programmatic WPF UI
-- Backdrop & Chrome: Windows 11 DWM Mica Alt + `WindowChrome` (`AllowsTransparency = false`, `WindowStyle.SingleBorderWindow`)
+- Backdrop & Chrome: Unified Win11 dark frame (`WindowStyle.None`, `AllowsTransparency = false`, `WindowChrome`, `ConfigureUnifiedWin11Frame`, `WM_GETMINMAXINFO` taskbar-safe maximize)
 - Typography: `Plus Jakarta Sans` (cached to `%LOCALAPPDATA%\iMShare\fonts\PlusJakartaSans.ttf`, fallback `Outfit, Segoe UI Variable Display, Segoe UI`) with `TextFormattingMode.Ideal`
 - Window Dimensions: `760x640` (Min: `640x550`)
 - No external frameworks — pure .NET Framework 4.8 / WPF / C# 5 compiler compatible
