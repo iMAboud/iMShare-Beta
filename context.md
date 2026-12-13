@@ -39,37 +39,39 @@
 | Fast Peer Handshake, Fluent Win11 Polish & Automated D1 Session Telemetry | Done | Fixed `_receiverNudgeRestart` dead-strategy loop bug, added `?since=60s` WebSocket replay + 1.6s pre-spawn wait + startup relay RTT pre-warm + 2s heartbeats, refined Windows 11 Fluent window/card/caption surfaces, removed Screen Share/Remote Control/Chat to focus cleanly on single-column file sharing (`720x620`), and added automated paired `sender`/`receiver` session telemetry to Cloudflare D1 (`imshare-telemetry`) |
 | File-Sharing QoL Pack | Done | Added drop-anywhere auto-switch (`_rootBorder.AllowDrop`), Windows taskbar progress (`TaskbarItemInfo`), compression before/after savings delta, elapsed transfer duration + clickable `Open Folder` banner, Fluent Recent Transfers cards with single-click Open Folder & context menu, live friend orbit sending indicator (`ntfy` signal poll) & `Copy Code`, download conflict policy (`--overwrite` vs `--rename`), and `SettingsDialog` Public Relay Health + `Re-probe` |
 | Right-Click Path Fix, Clickable Drop Zone & UI Polish | Done | Fixed `_explicitDownloadDir` priority over Settings custom dir and preserved launch path across `AppUpdaterService` relaunches; added web-redirect updater fallback on GitHub 403 rate limits; removed Upload button and made gradient dashed Transfer Queue box a clickable hero browse/drop target (`CreateUploadCloudHeroIcon`); upgraded typography to `TextFormattingMode.Ideal` (`760x650`) and modernized Fluent SVG caption/action icons |
+| 2027 Windows 11 Native Minimalist UI Overhaul | Done | Switched to Win11 DWM Mica Alt (`WindowChrome` + `NativeMethods.EnableWindows11MicaBackdrop`), `Plus Jakarta Sans` font (`UIStyles.GetModernFontFamily()` / `EnsureGoogleFontCachedAsync`), minimal 3-zone header with segmented `_tabDownload` / `_tabUpload` pill, icon-only Code copy pill, grouped utility capsule (`Zip`, conditional `Merge` / `Clear`), progressive disclosure hiding idle cards/queues/bars/empty trays, overlap-safe orbit clearance (`minCenterClearance`), Column-1 `_downloadSuccessCard` toast, and `iMShare.nss` (`Download Here` / `Download`) |
 
 ---
 
 ## Architecture Summary
 
-Single file: `iMShare.cs` (~10540 lines)
+Single file: `iMShare.cs` (10518 lines)
 - No XAML — all programmatic WPF UI
-- Window Dimensions: `760x650` (Min: `660x560`)
+- Backdrop & Chrome: Windows 11 DWM Mica Alt + `WindowChrome` (`AllowsTransparency = false`, `WindowStyle.SingleBorderWindow`)
+- Typography: `Plus Jakarta Sans` (cached to `%LOCALAPPDATA%\iMShare\fonts\PlusJakartaSans.ttf`, fallback `Outfit, Segoe UI Variable Display, Segoe UI`) with `TextFormattingMode.Ideal`
+- Window Dimensions: `760x640` (Min: `640x550`)
 - No external frameworks — pure .NET Framework 4.8 / WPF / C# 5 compiler compatible
 - Croc CLI as subprocess — not a library, spawned per transfer
 - ntfy.sh for silent peer signaling (`imshare_sig_*`) — zero chat UI overhead
 - Cloudflare Worker + D1 (`imshare-telemetry`) for automated paired transfer diagnostics
 - Build script: `compile.bat`
+- Shell extension config: `iMShare.nss`
 - Persistent Log: `log.txt` (in application root directory)
 
 ---
 
-## Key Line References (Quick Lookup)
+## Key Components
 
-| What | Line |
-|------|------|
-| AppLogger | 35 |
-| Entry point (`Program.Main`) | 189 |
-| Data models (`FriendItem`, `DownloadHistoryItem`, `QueueItemModel`) | 384–497 |
-| Settings service (`IsFirstRun`) | 499 |
-| IconHelper (Shell icon & bitmap loading) | 608 |
-| Croc installer & AppUpdaterService | 682, 1142 |
-| Croc process manager & `BuildTransferStrategies` | 1460 |
-| `TransferSignalService` & `SessionTelemetry` | 2350–2900 |
-| UI styles | 2642–3227 |
-| `MainWindow` constructor, Title Bar Status Badge & Maximize/Restore | 3229 |
-| `SettingsDialog`, `DebugLogDialog`, `SecretCodeDialog`, `FriendDialog` | 9270–10227 |
+- `AppLogger` — Monotonic 5MB rotating file logger (`log.txt`)
+- `Program.Main` — CLI parsing (`--upload`, `--download`), path sanitization, exception handlers
+- Data models — `FriendItem`, `DownloadHistoryItem`, `QueueItemModel`
+- `SettingsService` — Atomic JSON persistence (`%LOCALAPPDATA%\iMShare\iMShare.json`)
+- `IconHelper` — Win32 shell icon extraction & bitmap thumbnails
+- `CrocInstallerService` & `AppUpdaterService` — Core `croc` updates + `iMShare-Beta` self-updater with 403 web-redirect fallback
+- `CrocProcessManager` — Relay discovery/RTT probing & `BuildTransferStrategies`
+- `TransferSignalService` & `SessionTelemetry` — Peer signaling (`ntfy.sh`) + D1 telemetry
+- `NativeMethods` & `UIStyles` — DWM Mica Alt interop, `Plus Jakarta Sans` loader, hairline SVG icons
+- `MainWindow` — Minimal 3-zone Win11 chrome, segmented nav tabs, progressive Upload & Download views
+- Modals — `SettingsDialog`, `DebugLogDialog`, `SecretCodeDialog`, `FriendDialog`
 
 

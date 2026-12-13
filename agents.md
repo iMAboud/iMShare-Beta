@@ -119,48 +119,37 @@ dev/
 
 ---
 
-## UI Styles & Geometry Helpers — line 1250–1650
+## UI Styles & Geometry Helpers
 
 ### `UIStyles`
-- `CreateCloseIcon(brush, size)`: High-precision SVG XState close vector path.
-- `CreateMaxIcon(brush, size)`: High-precision SVG square maximize vector path.
-- `CreateRestoreIcon(brush, size)`: SVG dual-layer window restore vector path.
-- `CreateMinIcon(brush, size)`: SVG chevron minimize vector path.
-- `CreateClearIcon(brush, size)`: SVG waste basket clear vector path.
-- `CreateSettingsIcon(brush, size)`: SVG cog / gear settings vector path.
-- `CreateDownloadIcon(brush, size)`: Clean downward arrow entering horizontal tray vector path.
-- `CreateUploadIcon(brush, size)`: Upward arrow emerging from horizontal tray vector path.
-- `CreateCopyIcon(brush, size)`: Modern dual overlapping rounded document sheets vector path.
-- `AttachHoverGlow(element, color, baseRadius, hoverRadius, baseOpacity, hoverOpacity)`: Reusable mouse enter/leave glow animation engine with `DoubleAnimation` on blur and opacity.
-- `CreateWavePatternBrush()`: Geometric harmonic sine-wave tile brush.
+- `GetModernFontFamily()` / `EnsureGoogleFontCachedAsync()` — Loads rounded Google Font `Plus Jakarta Sans` from OS or `%LOCALAPPDATA%\iMShare\fonts\PlusJakartaSans.ttf` (fallback: `Outfit, Segoe UI Variable Display, Segoe UI`).
+- `CreateBrandMarkIcon`, `CreateCloseIcon`, `CreateMaxIcon`, `CreateRestoreIcon`, `CreateMinIcon`, `CreateClearIcon`, `CreateSettingsIcon`, `CreateDownloadIcon`, `CreateUploadIcon`, `CreateUploadCloudHeroIcon`, `CreateCopyIcon`, `CreateGitHubIcon` — Pure WPF hairline SVG geometry icons.
+- `AttachHoverGlow(element, color, baseRadius, hoverRadius, baseOpacity, hoverOpacity)`: Reusable mouse enter/leave glow animation engine.
 
 ---
 
 ## UI System (Programmatic WPF)
 
 ### `MainWindow`
-- Dimensions: `760x650` (Min: `660x560`), Borderless Windows 11 Fluent surface (`#111318`, `Segoe UI Variable Text`, `TextFormattingMode.Ideal`), `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload
-- **Title Bar & Window Controls**:
-  - Status Badge Pill: status dot (`_statusDot`), status text (`_lblTitleStatus`), live relay/RTT tooltip, and animated signal bars (`_lblStatusSignal`)
-  - Mode switch button (`⇄ Upload` / `⇄ Download`), Settings button, Fluent Minimize / Maximize / Red Close caption buttons
-  - Double-click title bar to toggle maximize/restore, drag-restore repositioning, and taskbar-aware work area constraints (`WM_GETMINMAXINFO`)
-- **Download View (Orbital Wheel & Progress Divider Composition)**:
-  - Central Hub: Title prompt, subtitle, 196px Fluent code input (`Enter code...` placeholder), `UIStyles.CreateDownloadIcon()` vector button, and animated `_downloadSuccessCard`
-  - Radial Orbit Ring: Dashed circular orbit (`_orbitCanvas`) placing friend satellite nodes (live sending status dot + `Copy Code`) and "+ Add Friend" node with dynamic sizing (42–64px) and instant 1-click `StartDownload()`
-  - Glowing Progress Bar Divider: Live dynamic progress bar (`_pbDownloadTrack` / `_pbDownloadFill`) directly above recent transfers
-  - Floating Recent Transfers Bar with Inline Live Metrics (`_lblDownloadPercent`, `_lblDownloadSpeed`, `_lblDownloadETA`) and Fluent cards with single-click Open Folder & context menu
-- **Upload View (Floating Queue Hub & Live Previews)**:
-  - Top Action Bar: Toggleable `Compress: ON/OFF` zip pipeline (before or mid-upload with progress, auto-upload & peer retry prompt), quick `Copy Code` pill, `CreateClearIcon()` clear button, and `Ctrl+V` file/folder paste
-  - Active Transfer Card: 28x28 rounded live thumbnail / shell icon preview, file name, size, animated progress track, and animated `_uploadSuccessCard`
-  - Queue Header Bar: "Transfer Queue" header (`_lblQueueHeader`) with "⚡ Merge All" button (`_btnMergeUpload`) triggering `MergeAllQueueIntoOneTransfer()`
-  - Queue Drop Zone: Gradient cyan-violet dashed container (`_queueDropContainer`) with centered clickable `CreateUploadCloudHeroIcon` empty state (opens multi-file browser on click, folder picker on right-click, `Ctrl+V`, or drag-and-drop; no bottom Upload button) and queue reorder (`▲` / `▼`) / remove (`✕`)
-  - Bottom Secret Code Card: Display and 1-click copy for your transfer code
+- Dimensions: `760x640` (Min: `640x550`), native Windows 11 DWM Mica Alt backdrop (`NativeMethods.EnableWindows11MicaBackdrop`, `WindowChrome`, `AllowsTransparency = false`, `WindowStyle.SingleBorderWindow`, translucent `#9413151D` root tint, `mainGrid.Margin = 7` when maximized), `TextFormattingMode.Ideal`, `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload.
+- **Minimal 3-Zone Header**:
+  - Left: `CreateBrandMarkIcon(20)` + `iMShare` + quiet `beta-X` pill + icon-only GitHub button
+  - Center: Grouped segmented pill navigation (`_tabDownload` | `_tabUpload`)
+  - Right: Conditional `Update` pill, minimal status pill (`_statusDot` + `_lblTitleStatus`, `_lblStatusSignal` hidden when idle), `Settings` cog, native `— □ ×` SVG caption buttons
+- **Download View (Overlap-Free Orbit & Progressive Disclosure)**:
+  - Top Utility Strip: Compact clickable `[📁 Target]` destination pill (Column 0), non-overlapping `_downloadSuccessCard` toast in Column 1 (`MaxWidth = 340`), and conditional live speed/ETA (Column 2)
+  - Radial Orbit Ring: Compact `"Receive"` + `212x42` code pill inside dashed `_orbitCanvas` with `minCenterClearance` overlap-proof radial math, dynamic friend nodes (live sending dot + `Copy Code`), and `+` node
+  - Progressive Footer: `_pbDownloadTrack` / `_pbDownloadFill` and `_recentSectionBorder` collapsed when idle / empty; Fluent Recent Transfers cards with Explorer open & context menu
+- **Upload View (Progressive Queue Hub & Icon-Only Code Copy)**:
+  - Top Action Strip: Compact `[code <copy-icon-only>]` pill (no `"Code"` text; redundant bottom Secret Code card removed) + grouped utility capsule (`Zip: OFF/ON`, conditional `Merge`, conditional `Trash` clear)
+  - Progressive Cards: `_activeUploadCard` and `_queueHeaderBar` collapsed when idle/empty
+  - Single Drop Canvas (`_queueDropContainer`): Whisper gradient dashed outline (`_queueDashedRect` collapsed when queue non-empty) + clickable/droppable empty state (`CreateUploadCloudHeroIcon`, left-click browse files, right-click folder, `Ctrl+V` paste; no Upload button) and reorder/remove cards
 
 ---
 
 ## Dialogs & Modals
 
-- **`SecretCodeDialog`**: Fluent dark modal for initial transfer code configuration.
+- **`SecretCodeDialog`**: Compact Win11 dark modal with `Plus Jakarta Sans` typography for initial transfer code configuration.
 - **`SettingsDialog`**: Single-view File Sharing settings (`Secret Code` / `Download Directory`, existing file conflict policy `--overwrite` vs `--rename`, `Custom Relay`, live `Public Relay Health` RTT list + `Re-probe`, `Core Engine Update`, `App Beta Update`, `Diagnostics & View Logs`, and `Auto-upload session diagnostics`).
 - **`DebugLogDialog`**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons.
 - **`FriendDialog`**: Add / Edit contact modal with avatar preview picker and pill action buttons.
