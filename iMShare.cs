@@ -3341,6 +3341,23 @@ namespace iMShare
             return path;
         }
 
+        public static FrameworkElement CreateUpdateRefreshIcon(Brush strokeBrush, double size = 14)
+        {
+            var vb = new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 20,12 A 8,8 0 1 1 17.65,6.35 M 20,4.5 V 9.5 H 15"),
+                Stroke = strokeBrush,
+                StrokeThickness = 2.1,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round
+            });
+            vb.Child = canvas;
+            return vb;
+        }
+
         private sealed class HoverGlowState
         {
             public DropShadowEffect Effect;
@@ -3556,7 +3573,8 @@ namespace iMShare
             fefBorder.SetValue(Border.BackgroundProperty, new SolidColorBrush(Color.FromArgb(200, 32, 34, 42)));
             fefBorder.SetValue(Border.BorderBrushProperty, new SolidColorBrush(Color.FromArgb(100, 255, 255, 255)));
             fefBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            fefBorder.SetValue(Border.PaddingProperty, new Thickness(8, 4, 8, 4));
+            double padX = Math.Max(10, Math.Round(radius * 0.65));
+            fefBorder.SetValue(Border.PaddingProperty, new Thickness(padX, 4, padX, 4));
 
             var fefScrollViewer = new FrameworkElementFactory(typeof(ScrollViewer), "PART_ContentHost");
             fefScrollViewer.SetValue(ScrollViewer.VerticalAlignmentProperty, VerticalAlignment.Center);
@@ -4140,7 +4158,6 @@ namespace iMShare
                             _pendingAppUpdate = info;
                             if (_btnAppUpdate != null)
                             {
-                                _btnAppUpdate.Content = "⬆ Update " + info.Tag;
                                 _btnAppUpdate.ToolTip = "Update iMShare to " + info.Tag + " and relaunch";
                                 _btnAppUpdate.Visibility = Visibility.Visible;
                             }
@@ -4265,11 +4282,12 @@ namespace iMShare
             // Center: Grouped Segmented Navigation Switcher (Download | Upload)
             Border navCapsule = new Border
             {
-                CornerRadius = new CornerRadius(10),
+                Height = 36,
+                CornerRadius = new CornerRadius(18),
                 Background = new SolidColorBrush(Color.FromArgb(140, 12, 14, 20)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(3),
+                Padding = new Thickness(4),
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
@@ -4323,24 +4341,24 @@ namespace iMShare
 
             _btnAppUpdate = new Button
             {
-                Content = "Update",
+                Content = UIStyles.CreateUpdateRefreshIcon(new SolidColorBrush(Color.FromRgb(95, 240, 155)), 14),
+                Width = 28,
                 Height = 28,
-                Padding = new Thickness(10, 0, 10, 0),
                 Margin = new Thickness(0, 0, 6, 0),
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
+                ToolTip = "Update Available",
                 Visibility = Visibility.Collapsed,
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(50, 34, 197, 94), Color.FromArgb(90, 34, 197, 94), Color.FromArgb(130, 34, 197, 94), Color.FromRgb(105, 235, 155), 8)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(42, 34, 197, 94), Color.FromArgb(88, 34, 197, 94), Color.FromArgb(128, 34, 197, 94), Color.FromRgb(95, 240, 155), 14)
             };
             _btnAppUpdate.Click += (s, e) =>
             {
                 if (_pendingAppUpdate == null) return;
                 _btnAppUpdate.IsEnabled = false;
-                _btnAppUpdate.Content = "Updating...";
+                _btnAppUpdate.ToolTip = "Updating to " + _pendingAppUpdate.Tag + "...";
+                if (_lblTitleStatus != null) _lblTitleStatus.Text = "Updating...";
                 AppUpdaterService.DownloadAndApplyUpdateAsync(
                     _pendingAppUpdate,
-                    statusMsg => { Dispatcher.BeginInvoke(new Action(delegate { if (_btnAppUpdate != null) _btnAppUpdate.Content = statusMsg; })); },
-                    pct => { Dispatcher.BeginInvoke(new Action(delegate { if (_btnAppUpdate != null) _btnAppUpdate.Content = string.Format("Updating {0}%", pct); })); },
+                    statusMsg => { Dispatcher.BeginInvoke(new Action(delegate { if (_lblTitleStatus != null) _lblTitleStatus.Text = statusMsg; })); },
+                    pct => { Dispatcher.BeginInvoke(new Action(delegate { if (_lblTitleStatus != null) _lblTitleStatus.Text = string.Format("Updating {0}%", pct); if (_btnAppUpdate != null) _btnAppUpdate.ToolTip = string.Format("Updating ({0}%)...", pct); })); },
                     CleanupBeforeSelfUpdate,
                     errMsg =>
                     {
@@ -4349,9 +4367,9 @@ namespace iMShare
                             if (_btnAppUpdate != null)
                             {
                                 _btnAppUpdate.IsEnabled = true;
-                                _btnAppUpdate.Content = "Retry " + _pendingAppUpdate.Tag;
-                                _btnAppUpdate.ToolTip = "Update failed: " + errMsg;
+                                _btnAppUpdate.ToolTip = "Update failed (" + errMsg + ") — click to retry " + _pendingAppUpdate.Tag;
                             }
+                            if (_lblTitleStatus != null) _lblTitleStatus.Text = "Ready";
                         }));
                     }
                 );
@@ -4584,11 +4602,11 @@ namespace iMShare
             Border codeCapsule = new Border
             {
                 Height = 32,
-                CornerRadius = new CornerRadius(9),
+                CornerRadius = new CornerRadius(16),
                 Background = new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(22, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 0, 4, 0),
+                Padding = new Thickness(14, 0, 4, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
             StackPanel spCodeCapsule = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -4611,7 +4629,7 @@ namespace iMShare
                 Width = 26,
                 Height = 26,
                 ToolTip = "Copy Code",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(35, 0, 229, 255), Color.FromArgb(65, 0, 229, 255), Colors.White, 6)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(35, 0, 229, 255), Color.FromArgb(65, 0, 229, 255), Colors.White, 13)
             };
             _btnCopyUploadCode.Click += (s, e) => CopyUploadCodeQuick();
             spCodeCapsule.Children.Add(_lblUploadCodeText);
@@ -5115,13 +5133,13 @@ namespace iMShare
 
             Border pillInputBorder = new Border
             {
-                Width = 212,
-                Height = 42,
-                CornerRadius = new CornerRadius(12),
+                Width = 224,
+                Height = 44,
+                CornerRadius = new CornerRadius(22),
                 Background = new SolidColorBrush(Color.FromArgb(225, 24, 27, 37)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(13, 2, 4, 2)
+                Padding = new Thickness(16, 2, 5, 2)
             };
 
             Grid gPill = new Grid();
@@ -5170,10 +5188,10 @@ namespace iMShare
             _btnStartDownload = new Button
             {
                 Content = UIStyles.CreateDownloadIcon(Brushes.White, 16),
-                Width = 32,
-                Height = 32,
+                Width = 34,
+                Height = 34,
                 ToolTip = "Download",
-                Style = UIStyles.CreateGradientButtonStyle(btnGradient, btnGradient, btnGradient, Colors.White, 9),
+                Style = UIStyles.CreateGradientButtonStyle(btnGradient, btnGradient, btnGradient, Colors.White, 17),
                 Margin = new Thickness(4, 0, 0, 0)
             };
             _btnStartDownload.Click += (s, e) => StartDownload();
@@ -5321,9 +5339,9 @@ namespace iMShare
         public void SwitchMode(string mode)
         {
             _currentMode = string.Equals(mode, "upload", StringComparison.OrdinalIgnoreCase) ? "upload" : "download";
-            var activeDlStyle = UIStyles.CreatePillButtonStyle(Color.FromArgb(52, 0, 180, 216), Color.FromArgb(72, 0, 180, 216), Color.FromArgb(95, 0, 180, 216), Colors.White, 7);
-            var activeUpStyle = UIStyles.CreatePillButtonStyle(Color.FromArgb(55, 168, 85, 247), Color.FromArgb(78, 168, 85, 247), Color.FromArgb(100, 168, 85, 247), Colors.White, 7);
-            var inactiveStyle = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(20, 255, 255, 255), Color.FromArgb(36, 255, 255, 255), Color.FromRgb(152, 168, 196), 7);
+            var activeDlStyle = UIStyles.CreatePillButtonStyle(Color.FromArgb(52, 0, 180, 216), Color.FromArgb(72, 0, 180, 216), Color.FromArgb(95, 0, 180, 216), Colors.White, 14);
+            var activeUpStyle = UIStyles.CreatePillButtonStyle(Color.FromArgb(55, 168, 85, 247), Color.FromArgb(78, 168, 85, 247), Color.FromArgb(100, 168, 85, 247), Colors.White, 14);
+            var inactiveStyle = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(20, 255, 255, 255), Color.FromArgb(36, 255, 255, 255), Color.FromRgb(152, 168, 196), 14);
 
             if (_currentMode == "upload")
             {
@@ -9734,7 +9752,7 @@ namespace iMShare
                 FontSize = 14.5,
                 FontWeight = FontWeights.Bold,
                 TextAlignment = TextAlignment.Center,
-                Style = UIStyles.CreateRoundedTextBoxStyle(12),
+                Style = UIStyles.CreateRoundedTextBoxStyle(19),
                 Margin = new Thickness(0, 0, 0, 4)
             };
             _txtCode.TextChanged += (s, e) =>
@@ -10105,7 +10123,7 @@ namespace iMShare
                     Text = _settingsService.Settings.code ?? SettingsService.GenerateDefaultCode(),
                     Height = 32,
                     FontSize = 12.5,
-                    Style = UIStyles.CreateRoundedTextBoxStyle(8)
+                    Style = UIStyles.CreateRoundedTextBoxStyle(16)
                 };
                 _lblCodeError = new TextBlock
                 {
@@ -10887,7 +10905,7 @@ namespace iMShare
             _txtName = new TextBox { Text = existing != null ? existing.name : "", Height = 32, FontSize = 12.5, Style = UIStyles.CreateRoundedTextBoxStyle(10), Margin = new Thickness(0, 0, 0, 8) };
 
             TextBlock lblCode = new TextBlock { Text = "Download Code", Foreground = Brushes.White, FontWeight = FontWeights.SemiBold, FontSize = 11.5, Margin = new Thickness(0, 0, 0, 4) };
-            _txtCode = new TextBox { Text = existing != null ? existing.download_code : "", Height = 32, FontSize = 12.5, Style = UIStyles.CreateRoundedTextBoxStyle(10), Margin = new Thickness(0, 0, 0, 4) };
+            _txtCode = new TextBox { Text = existing != null ? existing.download_code : "", Height = 32, FontSize = 12.5, Style = UIStyles.CreateRoundedTextBoxStyle(16), Margin = new Thickness(0, 0, 0, 4) };
 
             _lblError = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromRgb(255, 107, 107)), FontWeight = FontWeights.Bold, FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 10) };
 

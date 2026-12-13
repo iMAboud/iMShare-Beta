@@ -123,7 +123,7 @@ dev/
 
 ### `UIStyles`
 - `GetModernFontFamily()` / `EnsureGoogleFontCachedAsync()` — Loads rounded Google Font `Plus Jakarta Sans` from OS or `%LOCALAPPDATA%\iMShare\fonts\PlusJakartaSans.ttf` (fallback: `Outfit, Segoe UI Variable Display, Segoe UI`).
-- `CreateBrandMarkIcon`, `CreateCloseIcon`, `CreateChevronRightIcon`, `CreateMaxIcon`, `CreateRestoreIcon`, `CreateMinIcon`, `CreateClearIcon`, `CreateSettingsIcon`, `CreateDownloadIcon`, `CreateUploadIcon`, `CreateUploadCloudHeroIcon`, `CreateCopyIcon`, `CreateGitHubIcon` — Pure WPF hairline SVG geometry icons.
+- `CreateBrandMarkIcon`, `CreateCloseIcon`, `CreateChevronRightIcon`, `CreateUpdateRefreshIcon`, `CreateMaxIcon`, `CreateRestoreIcon`, `CreateMinIcon`, `CreateClearIcon`, `CreateSettingsIcon`, `CreateDownloadIcon`, `CreateUploadIcon`, `CreateUploadCloudHeroIcon`, `CreateCopyIcon`, `CreateGitHubIcon` — Pure WPF hairline SVG geometry icons.
 - `CreateFadeCaptionButtonStyle`, `CreateModernScrollBarStyle`, `CreateModernScrollViewerStyle`, `CreateModernCheckBoxStyle`, `ApplyModernControlResources` — Top-edge colored caption bars with hover fade-in icons, 5px rounded pill scrollbars, and non-square Fluent pill toggle switches.
 - `AttachHoverGlow(element, color, baseRadius, hoverRadius, baseOpacity, hoverOpacity)`: Reusable mouse enter/leave glow animation engine.
 
@@ -135,14 +135,14 @@ dev/
 - Dimensions: `760x640` (Min: `640x550`), unified Win11 dark frame (`WindowStyle.None`, `AllowsTransparency = false`, `WindowChrome`, `NativeMethods.ConfigureUnifiedWin11Frame` locking focused & unfocused shade/border identically, `WM_GETMINMAXINFO` taskbar-safe maximize, uniform `#151822` base), `TextFormattingMode.Ideal`, `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload.
 - **Minimal 3-Zone Header**:
   - Left: `CreateBrandMarkIcon(20)` + `iMShare` + quiet `beta-X` pill + icon-only GitHub button
-  - Center: Grouped segmented pill navigation (`_tabDownload` | `_tabUpload`)
-  - Right: Conditional `Update` pill, minimal status pill (`_statusDot` + `_lblTitleStatus`, `_lblStatusSignal` hidden when idle), `Settings` cog, top-edge blue/purple/red caption bars (`CreateFadeCaptionButtonStyle`, icon hidden at rest and fades in/out on hover)
+  - Center: Full-pill grouped segmented navigation (`CornerRadius 18` capsule, `_tabDownload` | `_tabUpload` `CornerRadius 14`)
+  - Right: Conditional circular green refresh `_btnAppUpdate` (`28x28`, icon-only `CreateUpdateRefreshIcon`), minimal status pill (`_statusDot` + `_lblTitleStatus`, `_lblStatusSignal` hidden when idle), `Settings` cog, top-edge blue/purple/red caption bars (`CreateFadeCaptionButtonStyle`, icon hidden at rest and fades in/out on hover)
 - **Download View (Overlap-Free Orbit & Progressive Disclosure)**:
   - Top Utility Strip: Compact clickable `[📁 Target]` destination pill (Column 0), non-overlapping `_downloadSuccessCard` toast in Column 1 (`MaxWidth = 340`), and conditional live speed/ETA (Column 2)
-  - Radial Orbit Ring: Compact `"Receive"` + `212x42` code pill inside dashed `_orbitCanvas` with `minCenterClearance` overlap-proof radial math, dynamic friend nodes (live sending dot + `Copy Code`), and `+` node
+  - Radial Orbit Ring: Compact `"Receive"` + `224x44` full-pill (`CornerRadius 22`) code input with `34x34` circular gradient download button inside dashed `_orbitCanvas` with `minCenterClearance` overlap-proof radial math, dynamic friend nodes (live sending dot + `Copy Code`), and `+` node
   - Progressive Footer: `_pbDownloadTrack` / `_pbDownloadFill` and `_recentSectionBorder` collapsed when idle / empty; Fluent Recent Transfers cards with Explorer open & context menu
 - **Upload View (Progressive Queue Hub & Icon-Only Code Copy)**:
-  - Top Action Strip: Compact `[code <copy-icon-only>]` pill (no `"Code"` text; redundant bottom Secret Code card removed) + grouped utility capsule (`Zip: OFF/ON`, conditional `Merge`, conditional `Trash` clear)
+  - Top Action Strip: Compact `[code <copy-icon-only>]` pill (`CornerRadius 16`, no `"Code"` text; redundant bottom Secret Code card removed) + grouped utility capsule (`Zip: OFF/ON`, conditional `Merge`, conditional `Trash` clear)
   - Progressive Cards: `_activeUploadCard` and `_queueHeaderBar` collapsed when idle/empty
   - Single Drop Canvas (`_queueDropContainer`): Whisper gradient dashed outline (`_queueDashedRect` collapsed when queue non-empty) + clickable/droppable empty state (`CreateUploadCloudHeroIcon`, left-click browse files, right-click folder, `Ctrl+V` paste; no Upload button) and reorder/remove cards
 
