@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -641,6 +641,7 @@ namespace iMShare
         public string stream_panic_shortcut { get; set; }
         public int stream_default_quality { get; set; }
         public bool compress_before_upload { get; set; }
+        public bool auto_upload_diagnostics { get; set; }
 
         public AppSettings()
         {
@@ -653,6 +654,7 @@ namespace iMShare
             stream_panic_shortcut = "Ctrl+Shift+S";
             stream_default_quality = 1;
             compress_before_upload = false;
+            auto_upload_diagnostics = true;
         }
     }
 
@@ -2029,6 +2031,24 @@ namespace iMShare
             return result;
         }
 
+        public static string GetRelayRttSnapshotJson()
+        {
+            lock (_relayCacheLock)
+            {
+                if (_lastRelayRtts.Count == 0) return "{}";
+                try
+                {
+                    var dict = new Dictionary<string, long>();
+                    foreach (var kv in _lastRelayRtts) dict[kv.Key] = kv.Value;
+                    return new JavaScriptSerializer().Serialize(dict);
+                }
+                catch
+                {
+                    return "{}";
+                }
+            }
+        }
+
         public static bool HasSystemProxyEnv()
         {
             try
@@ -2657,7 +2677,6 @@ namespace iMShare
             Disconnect();
         }
     }
-
     public class TransferSignalMessage
     {
         public string clientId { get; set; }
@@ -2680,6 +2699,7 @@ namespace iMShare
         private bool _isConnecting = false;
 
         public event Action<TransferSignalMessage> SignalReceived;
+        public event Action Connected;
 
         public bool IsConnected
         {
@@ -2739,10 +2759,15 @@ namespace iMShare
                 lock (_lock) { _ws = ws; }
 
                 string topic = "imshare_sig_" + room;
-                string url = "wss://ntfy.sh/" + topic + "/ws";
+                string url = "wss://ntfy.sh/" + topic + "/ws?since=60s";
                 await ws.ConnectAsync(new Uri(url), token);
 
                 lock (_lock) { _isConnecting = false; }
+                var connEvt = Connected;
+                if (connEvt != null)
+                {
+                    try { connEvt(); } catch { }
+                }
 
                 byte[] buffer = new byte[8192];
                 var sb = new StringBuilder();
@@ -2827,6 +2852,7 @@ namespace iMShare
                 var sig = _serializer.Deserialize<TransferSignalMessage>(messageObj.ToString());
                 if (sig == null || string.IsNullOrEmpty(sig.type)) return;
                 if (!string.IsNullOrEmpty(sig.clientId) && sig.clientId == _myClientId) return;
+                if (sig.timestamp > 0 && Math.Abs(SettingsService.GetCurrentUnixTimestamp() - sig.timestamp) > 90) return;
 
                 var evt = SignalReceived;
                 if (evt != null)
@@ -2908,6 +2934,316 @@ namespace iMShare
         public void Dispose()
         {
             Disconnect();
+        }
+    }
+
+    public static class SessionTelemetry
+    {
+        public const string EndpointUrl = "https://imshare-telemetry.a-boby14.workers.dev/ingest";
+        private const string IngestHeaderValue = "ims_beta_ingest_v1_9f4c2a8e";
+
+        public static string ComputeRoomHash(string roomCode)
+        {
+            try
+            {
+                string clean = Regex.Replace(roomCode ?? "", @"[^a-zA-Z0-9_-]", "").ToLowerInvariant();
+                if (string.IsNullOrEmpty(clean)) clean = "empty";
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                {
+                    byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(clean));
+                    var sb = new StringBuilder(16);
+                    for (int i = 0; i < 8 && i < hash.Length; i++)
+                    {
+                        sb.Append(hash[i].ToString("x2"));
+                    }
+                    return sb.ToString();
+                }
+            }
+            catch
+            {
+                return "unknown";
+            }
+        }
+
+        public static void PostPayloadAsync(Dictionary<string, object> payload)
+        {
+            if (payload == null) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    var js = new JavaScriptSerializer { MaxJsonLength = 512 * 1024 };
+                    string json = js.Serialize(payload);
+                    byte[] bytes = Encoding.UTF8.GetBytes(json);
+                    var req = (HttpWebRequest)WebRequest.Create(EndpointUrl);
+                    req.Method = "POST";
+                    req.ContentType = "application/json";
+                    req.Headers["X-iMShare-Ingest"] = IngestHeaderValue;
+                    req.UserAgent = "iMShare-Telemetry/" + AppUpdaterService.CurrentVersion;
+                    req.Timeout = 5000;
+                    req.ReadWriteTimeout = 5000;
+                    using (var s = req.GetRequestStream())
+                    {
+                        s.Write(bytes, 0, bytes.Length);
+                    }
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    {
+                    }
+                }
+                catch { }
+            });
+        }
+    }
+
+    public class TransferSessionTrace
+    {
+        private readonly object _lock = new object();
+        private readonly Stopwatch _sw = Stopwatch.StartNew();
+        private readonly List<Dictionary<string, object>> _events = new List<Dictionary<string, object>>();
+        private readonly StringBuilder _rawHead = new StringBuilder();
+        private readonly StringBuilder _rawTail = new StringBuilder();
+        private const int MaxHeadChars = 16384;
+        private const int MaxTailChars = 40000;
+
+        public string session_id;
+        public string room_hash;
+        public string role;
+        public string app_version;
+        public string croc_version;
+        public string machine_name;
+        public string os_version;
+        public string started_at_utc;
+        public string ended_at_utc;
+
+        public long? time_to_signal_ms;
+        public long? time_to_relay_probe_ms;
+        public long? time_to_croc_spawn_ms;
+        public long? time_to_peer_connect_ms;
+        public long? time_to_first_byte_ms;
+        public long? transfer_ms;
+        public long? total_ms;
+
+        public string outcome = "in_progress";
+        public string selected_relay = "";
+        public string peer_relay = "";
+        public string strategy_used = "";
+        public int attempt_count = 0;
+        public int nudge_restarts = 0;
+        public int compress_enabled = 0;
+        public int file_count = 0;
+        public long total_bytes = 0;
+        public long avg_speed_bps = 0;
+        public string relay_rtts_json = "{}";
+        private bool _interimUploaded = false;
+        private long _firstByteMs = -1;
+
+        public TransferSessionTrace(string roleName, string roomCode, string crocVer, int files, long bytes, bool compressOn)
+        {
+            session_id = Guid.NewGuid().ToString("N");
+            role = roleName;
+            room_hash = SessionTelemetry.ComputeRoomHash(roomCode);
+            app_version = AppUpdaterService.CurrentVersion;
+            croc_version = CrocInstallerService.NormalizeVersion(crocVer);
+            try { machine_name = Environment.MachineName; } catch { machine_name = ""; }
+            try { os_version = Environment.OSVersion.VersionString; } catch { os_version = ""; }
+            started_at_utc = DateTime.UtcNow.ToString("o");
+            file_count = files;
+            total_bytes = bytes;
+            compress_enabled = compressOn ? 1 : 0;
+            RecordEvent("session_start", role);
+        }
+
+        public long ElapsedMs { get { return _sw.ElapsedMilliseconds; } }
+
+        public void RecordEvent(string ev, string detail)
+        {
+            lock (_lock)
+            {
+                if (_events.Count >= 200) return;
+                var d = new Dictionary<string, object>();
+                d["t_ms"] = _sw.ElapsedMilliseconds;
+                d["utc"] = DateTime.UtcNow.ToString("HH:mm:ss.fff");
+                d["ev"] = ev ?? "";
+                if (!string.IsNullOrEmpty(detail)) d["detail"] = detail.Length > 240 ? detail.Substring(0, 240) : detail;
+                _events.Add(d);
+            }
+        }
+
+        public void AppendRawLine(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            string trimmed = line.Trim();
+            if (trimmed.Contains("% |") && !trimmed.Contains("0% |") && !trimmed.Contains("100% |"))
+            {
+                return;
+            }
+            lock (_lock)
+            {
+                string entry = string.Format("[+{0}ms] {1}\n", _sw.ElapsedMilliseconds, trimmed);
+                if (_rawHead.Length + entry.Length <= MaxHeadChars)
+                {
+                    _rawHead.Append(entry);
+                }
+                else
+                {
+                    _rawTail.Append(entry);
+                    if (_rawTail.Length > MaxTailChars)
+                    {
+                        _rawTail.Remove(0, _rawTail.Length - MaxTailChars);
+                    }
+                }
+            }
+        }
+
+        public void MarkSignalConnected()
+        {
+            lock (_lock)
+            {
+                if (!time_to_signal_ms.HasValue)
+                {
+                    time_to_signal_ms = _sw.ElapsedMilliseconds;
+                    RecordEventLocked("signal_ws_open", "");
+                }
+            }
+        }
+
+        public void MarkRelayProbed(string rttsJson)
+        {
+            lock (_lock)
+            {
+                if (!time_to_relay_probe_ms.HasValue)
+                {
+                    time_to_relay_probe_ms = _sw.ElapsedMilliseconds;
+                    if (!string.IsNullOrEmpty(rttsJson)) relay_rtts_json = rttsJson;
+                    RecordEventLocked("relay_probe_done", "");
+                }
+            }
+        }
+
+        public void MarkCrocSpawn(string strategyLabel, string relay)
+        {
+            lock (_lock)
+            {
+                attempt_count++;
+                if (!time_to_croc_spawn_ms.HasValue) time_to_croc_spawn_ms = _sw.ElapsedMilliseconds;
+                strategy_used = strategyLabel ?? "";
+                selected_relay = relay ?? "";
+                RecordEventLocked("croc_spawn", strategy_used);
+            }
+        }
+
+        public void MarkPeerConnect()
+        {
+            lock (_lock)
+            {
+                if (!time_to_peer_connect_ms.HasValue)
+                {
+                    time_to_peer_connect_ms = _sw.ElapsedMilliseconds;
+                    RecordEventLocked("peer_connect", selected_relay);
+                }
+            }
+        }
+
+        public void MarkFirstByte()
+        {
+            lock (_lock)
+            {
+                if (!time_to_first_byte_ms.HasValue)
+                {
+                    long ms = _sw.ElapsedMilliseconds;
+                    time_to_first_byte_ms = ms;
+                    _firstByteMs = ms;
+                    RecordEventLocked("first_byte", "");
+                }
+            }
+        }
+
+        public void Finish(string finalOutcome, long bytesTransferred)
+        {
+            lock (_lock)
+            {
+                long endMs = _sw.ElapsedMilliseconds;
+                total_ms = endMs;
+                ended_at_utc = DateTime.UtcNow.ToString("o");
+                outcome = finalOutcome ?? "unknown";
+                if (bytesTransferred > 0) total_bytes = bytesTransferred;
+                if (_firstByteMs >= 0 && endMs >= _firstByteMs)
+                {
+                    long txMs = Math.Max(1L, endMs - _firstByteMs);
+                    transfer_ms = txMs;
+                    if (total_bytes > 0) avg_speed_bps = (total_bytes * 1000L) / txMs;
+                }
+                RecordEventLocked("session_end", outcome);
+            }
+        }
+
+        public void MaybeUploadInterim(bool enabled)
+        {
+            if (!enabled) return;
+            lock (_lock)
+            {
+                if (_interimUploaded || _sw.ElapsedMilliseconds < 10000) return;
+                _interimUploaded = true;
+            }
+            UploadAsync(true);
+        }
+
+        public void UploadAsync(bool enabled)
+        {
+            if (!enabled) return;
+            Dictionary<string, object> p;
+            lock (_lock)
+            {
+                var js = new JavaScriptSerializer();
+                string rawCombined = _rawHead.ToString();
+                if (_rawTail.Length > 0)
+                {
+                    rawCombined = rawCombined + "\n...[middle omitted]...\n" + _rawTail.ToString();
+                }
+
+                p = new Dictionary<string, object>();
+                p["session_id"] = session_id;
+                p["room_hash"] = room_hash;
+                p["role"] = role;
+                p["app_version"] = app_version;
+                p["croc_version"] = croc_version;
+                p["machine_name"] = machine_name;
+                p["os_version"] = os_version;
+                p["started_at_utc"] = started_at_utc;
+                p["ended_at_utc"] = ended_at_utc;
+                p["total_ms"] = total_ms;
+                p["time_to_signal_ms"] = time_to_signal_ms;
+                p["time_to_relay_probe_ms"] = time_to_relay_probe_ms;
+                p["time_to_croc_spawn_ms"] = time_to_croc_spawn_ms;
+                p["time_to_peer_connect_ms"] = time_to_peer_connect_ms;
+                p["time_to_first_byte_ms"] = time_to_first_byte_ms;
+                p["transfer_ms"] = transfer_ms;
+                p["outcome"] = outcome;
+                p["selected_relay"] = selected_relay;
+                p["peer_relay"] = peer_relay;
+                p["strategy_used"] = strategy_used;
+                p["attempt_count"] = attempt_count;
+                p["nudge_restarts"] = nudge_restarts;
+                p["compress_enabled"] = compress_enabled;
+                p["file_count"] = file_count;
+                p["total_bytes"] = total_bytes;
+                p["avg_speed_bps"] = avg_speed_bps;
+                p["relay_rtts_json"] = relay_rtts_json;
+                p["events_json"] = js.Serialize(_events);
+                p["raw_log"] = rawCombined;
+            }
+            SessionTelemetry.PostPayloadAsync(p);
+        }
+
+        private void RecordEventLocked(string ev, string detail)
+        {
+            if (_events.Count >= 200) return;
+            var d = new Dictionary<string, object>();
+            d["t_ms"] = _sw.ElapsedMilliseconds;
+            d["utc"] = DateTime.UtcNow.ToString("HH:mm:ss.fff");
+            d["ev"] = ev ?? "";
+            if (!string.IsNullOrEmpty(detail)) d["detail"] = detail.Length > 240 ? detail.Substring(0, 240) : detail;
+            _events.Add(d);
         }
     }
     #endregion
@@ -7452,6 +7788,9 @@ namespace iMShare
         private long _lastDownloadUiTickMs = 0;
         private string _activeDownloadRelay = "";
         private string _lastDownloadCode = null;
+        private TransferSessionTrace _activeUploadTrace = null;
+        private TransferSessionTrace _activeDownloadTrace = null;
+        private TextBlock _lblDownloadPlaceholder;
         private TextBlock _lblUploadFileSize;
         private TextBox _txtUploadPath;
         private Button _btnClearUpload;
@@ -7630,11 +7969,22 @@ namespace iMShare
 
             _uploadSignalService = new TransferSignalService();
             _uploadSignalService.SignalReceived += OnUploadSignalReceived;
+            _uploadSignalService.Connected += delegate
+            {
+                var tr = _activeUploadTrace;
+                if (tr != null) tr.MarkSignalConnected();
+            };
             _downloadSignalService = new TransferSignalService();
             _downloadSignalService.SignalReceived += OnDownloadSignalReceived;
+            _downloadSignalService.Connected += delegate
+            {
+                var tr = _activeDownloadTrace;
+                if (tr != null) tr.MarkSignalConnected();
+            };
             CrocInstallerService.CrocUpdated += OnCrocEngineUpdated;
 
             Title = "iMShare";
+            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
@@ -7698,6 +8048,16 @@ namespace iMShare
 
             CrocInstallerService.AutoCheckAndUpdateOnLaunchSilentAsync();
 
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    var pool = CrocProcessManager.DiscoverPublicRelays();
+                    CrocProcessManager.ProbeReachableRelays(pool, 1200);
+                }
+                catch { }
+            });
+
             AppUpdaterService.CheckForUpdateAsync(info =>
             {
                 if (info != null && info.IsUpdateAvailable)
@@ -7731,17 +8091,17 @@ namespace iMShare
         {
             _rootBorder = new Border
             {
-                CornerRadius = new CornerRadius(18),
-                Background = new SolidColorBrush(Color.FromArgb(255, 7, 9, 14)),
-                BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(220, 168, 85, 247), Color.FromArgb(190, 0, 229, 255)),
-                BorderThickness = new Thickness(1.4),
+                CornerRadius = new CornerRadius(12),
+                Background = new SolidColorBrush(Color.FromArgb(252, 17, 19, 24)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(44, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
                 Margin = new Thickness(12),
                 ClipToBounds = true,
                 Effect = new DropShadowEffect
                 {
-                    BlurRadius = 36,
-                    ShadowDepth = 6,
-                    Opacity = 0.85,
+                    BlurRadius = 28,
+                    ShadowDepth = 4,
+                    Opacity = 0.65,
                     Color = Colors.Black
                 }
             };
@@ -7749,7 +8109,7 @@ namespace iMShare
             // Main Grid layered with background ambient glows
             Grid rootLayerGrid = new Grid();
 
-            // Background Ambient Glows: Purple on left bottom, Teal on right bottom
+            // Background Ambient Glows: Soft Mica-inspired subtle accents
             Grid glowGrid = new Grid { IsHitTestVisible = false };
             
             var purpleGlow = new Ellipse
@@ -7759,9 +8119,9 @@ namespace iMShare
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(-60, 0, 0, -60),
-                Fill = new RadialGradientBrush(Color.FromArgb(70, 138, 92, 246), Color.FromArgb(0, 138, 92, 246)),
+                Fill = new RadialGradientBrush(Color.FromArgb(42, 138, 92, 246), Color.FromArgb(0, 138, 92, 246)),
                 Effect = new BlurEffect { Radius = 75 },
-                Opacity = 0.90
+                Opacity = 0.45
             };
 
             var tealGlow = new Ellipse
@@ -7771,9 +8131,9 @@ namespace iMShare
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, -70, -70),
-                Fill = new RadialGradientBrush(Color.FromArgb(60, 0, 210, 245), Color.FromArgb(0, 0, 210, 245)),
+                Fill = new RadialGradientBrush(Color.FromArgb(36, 0, 210, 245), Color.FromArgb(0, 0, 210, 245)),
                 Effect = new BlurEffect { Radius = 85 },
-                Opacity = 0.85
+                Opacity = 0.40
             };
 
             glowGrid.Children.Add(purpleGlow);
@@ -7785,7 +8145,7 @@ namespace iMShare
             {
                 Background = UIStyles.CreateWavePatternBrush(),
                 IsHitTestVisible = false,
-                Opacity = 0.18
+                Opacity = 0.06
             };
             rootLayerGrid.Children.Add(appWaveBg);
 
@@ -7942,13 +8302,13 @@ namespace iMShare
             // Status Badge Pill: ● Ready  ılı
             _statusPillBorder = new Border
             {
-                Height = 30,
-                CornerRadius = new CornerRadius(15),
-                Background = new SolidColorBrush(Color.FromArgb(230, 13, 18, 28)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(110, 60, 80, 115)),
+                Height = 28,
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromArgb(220, 26, 29, 38)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 0, 14, 0),
-                Margin = new Thickness(0, 0, 10, 0),
+                Padding = new Thickness(10, 0, 12, 0),
+                Margin = new Thickness(0, 0, 8, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
 
@@ -7995,20 +8355,20 @@ namespace iMShare
             {
                 Content = "⇄  Upload",
                 Width = 92,
-                Height = 30,
-                Margin = new Thickness(0, 0, 8, 0),
+                Height = 28,
+                Margin = new Thickness(0, 0, 6, 0),
                 FontSize = 11.5,
                 Style = UIStyles.CreateGradientButtonStyle(
                     new SolidColorBrush(Color.FromArgb(70, 0, 180, 216)),
                     new SolidColorBrush(Color.FromArgb(110, 0, 180, 216)),
                     new SolidColorBrush(Color.FromArgb(150, 0, 180, 216)),
-                    Color.FromRgb(0, 235, 255), 15),
+                    Color.FromRgb(0, 235, 255), 8),
                 Effect = new DropShadowEffect
                 {
                     Color = Color.FromRgb(0, 229, 255),
-                    BlurRadius = 16,
+                    BlurRadius = 8,
                     ShadowDepth = 0,
-                    Opacity = 0.90
+                    Opacity = 0.40
                 }
             };
             _btnSwitchMode.Click += (s, e) =>
@@ -8045,63 +8405,60 @@ namespace iMShare
             {
                 Content = UIStyles.CreateSettingsIcon(Brushes.White, 14),
                 Width = 32,
-                Height = 30,
-                Margin = new Thickness(0, 0, 8, 0),
+                Height = 28,
+                Margin = new Thickness(0, 0, 6, 0),
                 ToolTip = "Settings",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 15)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(52, 255, 255, 255), Color.FromArgb(80, 255, 255, 255), Colors.White, 6)
             };
             _btnSettings.Click += (s, e) =>
             {
                 AppLogger.Log("Settings button clicked");
                 OpenSettingsDialog();
             };
-            UIStyles.AttachHoverGlow(_btnSettings, Color.FromArgb(180, 255, 255, 255), 6, 16, 0.4, 0.9);
+            UIStyles.AttachHoverGlow(_btnSettings, Color.FromArgb(140, 255, 255, 255), 2, 10, 0.2, 0.6);
 
             _btnMin = new Button
             {
                 Content = UIStyles.CreateMinIcon(Brushes.White, 12),
-                Width = 32,
-                Height = 30,
-                Margin = new Thickness(0, 0, 8, 0),
+                Width = 36,
+                Height = 28,
+                Margin = new Thickness(0, 0, 2, 0),
                 ToolTip = "Minimize",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 15)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Colors.White, 6)
             };
             _btnMin.Click += (s, e) =>
             {
                 AppLogger.Log("Minimize button clicked");
                 WindowState = WindowState.Minimized;
             };
-            UIStyles.AttachHoverGlow(_btnMin, Color.FromArgb(180, 255, 255, 255), 6, 16, 0.4, 0.9);
 
             _btnMax = new Button
             {
                 Content = UIStyles.CreateMaxIcon(Brushes.White, 12),
-                Width = 32,
-                Height = 30,
-                Margin = new Thickness(0, 0, 8, 0),
+                Width = 36,
+                Height = 28,
+                Margin = new Thickness(0, 0, 2, 0),
                 ToolTip = "Maximize",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 15)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Colors.White, 6)
             };
             _btnMax.Click += (s, e) =>
             {
                 ToggleMaximize();
             };
-            UIStyles.AttachHoverGlow(_btnMax, Color.FromArgb(180, 255, 255, 255), 6, 16, 0.4, 0.9);
 
             _btnClose = new Button
             {
                 Content = UIStyles.CreateCloseIcon(Brushes.White, 11),
-                Width = 32,
-                Height = 30,
+                Width = 36,
+                Height = 28,
                 ToolTip = "Close",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(50, 235, 75, 75), Color.FromArgb(180, 235, 75, 75), Color.FromArgb(220, 235, 75, 75), Colors.White, 15)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 196, 43, 28), Color.FromRgb(196, 43, 28), Color.FromRgb(175, 35, 22), Colors.White, 6)
             };
             _btnClose.Click += (s, e) =>
             {
                 AppLogger.Log("Close button clicked");
                 Close();
             };
-            UIStyles.AttachHoverGlow(_btnClose, Color.FromRgb(239, 68, 68), 8, 20, 0.5, 0.95);
 
             spTitleBtns.Children.Add(_btnAppUpdate);
             spTitleBtns.Children.Add(_statusPillBorder);
@@ -8278,26 +8635,26 @@ namespace iMShare
             _btnCopyUploadCode = new Button
             {
                 Content = spCopyQuick,
-                Height = 30,
+                Height = 28,
                 Padding = new Thickness(10, 0, 10, 0),
                 Margin = new Thickness(0, 0, 6, 0),
                 ToolTip = "Copy upload secret code",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(30, 0, 229, 255), Color.FromArgb(90, 0, 229, 255), Color.FromArgb(130, 0, 229, 255), Colors.White, 15)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(30, 0, 229, 255), Color.FromArgb(75, 0, 229, 255), Color.FromArgb(115, 0, 229, 255), Colors.White, 8)
             };
             _btnCopyUploadCode.Click += (s, e) => CopyUploadCodeQuick();
-            UIStyles.AttachHoverGlow(_btnCopyUploadCode, Color.FromRgb(0, 229, 255), 8, 18, 0.4, 0.9);
+            UIStyles.AttachHoverGlow(_btnCopyUploadCode, Color.FromRgb(0, 229, 255), 4, 12, 0.25, 0.65);
             spUploadActions.Children.Add(_btnCopyUploadCode);
 
             _btnClearUpload = new Button
             {
                 Content = UIStyles.CreateClearIcon(Brushes.White, 14),
                 Width = 30,
-                Height = 30,
+                Height = 28,
                 ToolTip = "Clear Upload",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(25, 255, 255, 255), Color.FromArgb(140, 230, 70, 70), Color.FromArgb(180, 230, 70, 70), Colors.White, 15)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(140, 230, 70, 70), Color.FromArgb(180, 230, 70, 70), Colors.White, 8)
             };
             _btnClearUpload.Click += (s, e) => ClearUpload();
-            UIStyles.AttachHoverGlow(_btnClearUpload, Color.FromRgb(239, 68, 68), 8, 20, 0.4, 0.9);
+            UIStyles.AttachHoverGlow(_btnClearUpload, Color.FromRgb(239, 68, 68), 4, 14, 0.25, 0.65);
             spUploadActions.Children.Add(_btnClearUpload);
             topActionBar.Children.Add(spUploadActions);
             Grid.SetColumn(spUploadActions, 1);
@@ -8306,13 +8663,15 @@ namespace iMShare
             uploadMainGrid.Children.Add(topActionBar);
             Grid.SetRow(topActionBar, 0);
 
-            // Active Transfer Floating Section & Progress
+            // Active Transfer Fluent Card & Progress
             Border activeCard = new Border
             {
-                Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0),
-                Padding = new Thickness(2, 2, 2, 6),
-                Margin = new Thickness(0, 0, 0, 6)
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(185, 24, 27, 36)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 0, 0, 8)
             };
 
             StackPanel spActive = new StackPanel();
@@ -8469,10 +8828,10 @@ namespace iMShare
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 ToolTip = "Merge active and queued items into a single transfer batch",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 138, 92, 246), Color.FromArgb(120, 138, 92, 246), Color.FromArgb(180, 138, 92, 246), Color.FromRgb(185, 135, 255), 13)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(35, 138, 92, 246), Color.FromArgb(95, 138, 92, 246), Color.FromArgb(145, 138, 92, 246), Color.FromRgb(200, 165, 255), 8)
             };
             _btnMergeUpload.Click += (s, e) => MergeAllQueueIntoOneTransfer();
-            UIStyles.AttachHoverGlow(_btnMergeUpload, Color.FromRgb(185, 135, 255), 8, 26, 0.5, 1.0);
+            UIStyles.AttachHoverGlow(_btnMergeUpload, Color.FromRgb(168, 85, 247), 4, 14, 0.25, 0.65);
 
             queueHeaderBar.Children.Add(spQueueTitle);
             Grid.SetColumn(spQueueTitle, 0);
@@ -8485,8 +8844,10 @@ namespace iMShare
             // Queue Items & Drop Zone Container
             _queueDropContainer = new Border
             {
-                CornerRadius = new CornerRadius(14),
-                Background = new SolidColorBrush(Color.FromArgb(200, 11, 15, 24)),
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(200, 21, 24, 32)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
                 Margin = new Thickness(0, 0, 0, 8),
                 Padding = new Thickness(8, 8, 8, 8),
                 AllowDrop = true,
@@ -8506,10 +8867,10 @@ namespace iMShare
             // Dotted border layer
             System.Windows.Shapes.Rectangle queueDashedBorder = new System.Windows.Shapes.Rectangle
             {
-                RadiusX = 14,
-                RadiusY = 14,
-                Stroke = new SolidColorBrush(Color.FromArgb(140, 0, 229, 255)),
-                StrokeThickness = 1.6,
+                RadiusX = 10,
+                RadiusY = 10,
+                Stroke = new SolidColorBrush(Color.FromArgb(95, 0, 210, 245)),
+                StrokeThickness = 1.2,
                 StrokeDashArray = new DoubleCollection { 4, 3 },
                 IsHitTestVisible = false
             };
@@ -8565,10 +8926,10 @@ namespace iMShare
                 Padding = new Thickness(28, 0, 28, 0),
                 Margin = new Thickness(0, 6, 0, 12),
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Style = UIStyles.CreateGradientButtonStyle(sendBrush, sendHover, sendPress, Colors.White, 18)
+                Style = UIStyles.CreateGradientButtonStyle(sendBrush, sendHover, sendPress, Colors.White, 8)
             };
             _btnSendFile.Click += BtnSendFile_Click;
-            UIStyles.AttachHoverGlow(_btnSendFile, Color.FromRgb(0, 210, 245), 10, 24, 0.6, 0.95);
+            UIStyles.AttachHoverGlow(_btnSendFile, Color.FromRgb(0, 210, 245), 6, 16, 0.35, 0.75);
 
             gQueueRoot.Children.Add(_btnSendFile);
             Grid.SetRow(_btnSendFile, 1);
@@ -8577,12 +8938,15 @@ namespace iMShare
             uploadMainGrid.Children.Add(_queueDropContainer);
             Grid.SetRow(_queueDropContainer, 3);
 
-            // Secret Code Bottom Floating Row
+            // Secret Code Bottom Fluent Card
             Border codeBottomCard = new Border
             {
-                Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0),
-                Padding = new Thickness(2, 6, 2, 4)
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(185, 24, 27, 36)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 2, 0, 0)
             };
 
             Grid gCodeBottom = new Grid();
@@ -8637,12 +9001,12 @@ namespace iMShare
             _uploadGrid.Children.Add(uploadOuterBorder);
             Grid.SetColumn(uploadOuterBorder, 0);
 
-            // Right Column: Upload Live Chat Panel (Compact Dark Glass)
+            // Right Column: Upload Live Chat Panel (Fluent Surface)
             Border uploadChatBorder = new Border
             {
-                CornerRadius = new CornerRadius(16),
-                Background = new SolidColorBrush(Color.FromArgb(220, 10, 14, 22)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(110, 55, 75, 110)),
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(200, 21, 24, 32)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
                 ClipToBounds = true
             };
@@ -8812,8 +9176,8 @@ namespace iMShare
 
             TextBlock lblConnectSubtitle = new TextBlock
             {
-                Text = "Enter the 6-character code\nshown on the sender's device",
-                Foreground = new SolidColorBrush(Color.FromRgb(190, 205, 225)),
+                Text = "Enter sender's code or click a friend",
+                Foreground = new SolidColorBrush(Color.FromRgb(185, 198, 218)),
                 FontSize = 10.5,
                 FontWeight = FontWeights.Medium,
                 TextAlignment = TextAlignment.Center,
@@ -8821,28 +9185,38 @@ namespace iMShare
                 Margin = new Thickness(0, 0, 0, 12)
             };
 
-            // Shorter Central Pill Input Box (fits cleanly inside the satellite orbit)
+            // Fluent Code Input Box (fits cleanly inside the satellite orbit)
             Border pillInputBorder = new Border
             {
-                Width = 190,
-                Height = 42,
-                CornerRadius = new CornerRadius(21),
-                Background = new SolidColorBrush(Color.FromArgb(245, 13, 17, 26)),
-                BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(200, 168, 85, 247), Color.FromArgb(180, 0, 229, 255)),
-                BorderThickness = new Thickness(1.4),
+                Width = 196,
+                Height = 40,
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(235, 22, 25, 34)),
+                BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(165, 168, 85, 247), Color.FromArgb(155, 0, 229, 255)),
+                BorderThickness = new Thickness(1.2),
                 Padding = new Thickness(12, 2, 4, 2),
-                Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 2, Opacity = 0.55, Color = Color.FromRgb(138, 92, 246) }
+                Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 2, Opacity = 0.35, Color = Color.FromRgb(138, 92, 246) }
             };
 
             Grid gPill = new Grid();
             gPill.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             gPill.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+            _lblDownloadPlaceholder = new TextBlock
+            {
+                Text = "Enter code...",
+                Foreground = new SolidColorBrush(Color.FromArgb(115, 175, 190, 215)),
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Margin = new Thickness(2, 0, 0, 0)
+            };
+
             _txtDownloadCode = new TextBox
             {
-                Height = 34,
+                Height = 32,
                 FontSize = 12.5,
-                FontWeight = FontWeights.Bold,
+                FontWeight = FontWeights.SemiBold,
                 Foreground = Brushes.White,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
@@ -8853,6 +9227,10 @@ namespace iMShare
             _txtDownloadCode.KeyDown += (s, e) => { if (e.Key == Key.Enter) StartDownload(); };
             _txtDownloadCode.TextChanged += (s, e) =>
             {
+                if (_lblDownloadPlaceholder != null)
+                {
+                    _lblDownloadPlaceholder.Visibility = string.IsNullOrEmpty(_txtDownloadCode.Text) ? Visibility.Visible : Visibility.Collapsed;
+                }
                 _downloadDebounceTimer.Stop();
                 string c = _txtDownloadCode.Text.Trim();
                 if (c.Length >= 6) _downloadDebounceTimer.Start();
@@ -8869,15 +9247,17 @@ namespace iMShare
             _btnStartDownload = new Button
             {
                 Content = UIStyles.CreateDownloadIcon(Brushes.White, 14),
-                Width = 32,
-                Height = 32,
+                Width = 30,
+                Height = 30,
                 ToolTip = "Download",
-                Style = UIStyles.CreateGradientButtonStyle(btnGradient, btnGradient, btnGradient, Colors.White, 16),
+                Style = UIStyles.CreateGradientButtonStyle(btnGradient, btnGradient, btnGradient, Colors.White, 8),
                 Margin = new Thickness(2, 0, 0, 0)
             };
             _btnStartDownload.Click += (s, e) => StartDownload();
-            UIStyles.AttachHoverGlow(_btnStartDownload, Color.FromRgb(0, 229, 255), 10, 28, 0.7, 1.0);
+            UIStyles.AttachHoverGlow(_btnStartDownload, Color.FromRgb(0, 229, 255), 6, 16, 0.35, 0.75);
 
+            gPill.Children.Add(_lblDownloadPlaceholder);
+            Grid.SetColumn(_lblDownloadPlaceholder, 0);
             gPill.Children.Add(_txtDownloadCode);
             Grid.SetColumn(_txtDownloadCode, 0);
             gPill.Children.Add(_btnStartDownload);
@@ -9061,12 +9441,12 @@ namespace iMShare
             _downloadGrid.Children.Add(hubOuterBorder);
             Grid.SetColumn(hubOuterBorder, 0);
 
-            // --- RIGHT COLUMN: LIVE TRANSFER CHAT PANEL (Compact Dark Glass) ---
+            // --- RIGHT COLUMN: LIVE TRANSFER CHAT PANEL (Fluent Surface) ---
             Border chatPanelBorder = new Border
             {
-                CornerRadius = new CornerRadius(16),
-                Background = new SolidColorBrush(Color.FromArgb(220, 10, 14, 22)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(110, 55, 75, 110)),
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Color.FromArgb(200, 21, 24, 32)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
                 ClipToBounds = true
             };
@@ -11077,18 +11457,18 @@ namespace iMShare
                 if (_uploadGrid != null) _uploadGrid.Visibility = Visibility.Visible;
                 _lblTitle.Text = "Upload";
                 _btnSwitchMode.Content = "⇄  Download";
-                _rootBorder.BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(140, 0, 180, 216), Color.FromArgb(120, 156, 106, 222));
+                _rootBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(70, 168, 85, 247));
                 _btnSwitchMode.Style = UIStyles.CreateGradientButtonStyle(
                     new SolidColorBrush(Color.FromArgb(45, 156, 106, 222)),
                     new SolidColorBrush(Color.FromArgb(85, 156, 106, 222)),
                     new SolidColorBrush(Color.FromArgb(120, 156, 106, 222)),
-                    Color.FromRgb(185, 135, 255), 15);
-                UIStyles.AttachHoverGlow(_btnSwitchMode, Color.FromRgb(185, 135, 255), 10, 28, 0.65, 1.0);
+                    Color.FromRgb(185, 135, 255), 8);
+                UIStyles.AttachHoverGlow(_btnSwitchMode, Color.FromRgb(185, 135, 255), 4, 12, 0.30, 0.65);
 
                 if (_btnStream != null)
                 {
-                    _btnStream.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 15);
-                    UIStyles.AttachHoverGlow(_btnStream, Color.FromRgb(168, 85, 247), 6, 18, 0.4, 0.95);
+                    _btnStream.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(52, 255, 255, 255), Color.FromArgb(80, 255, 255, 255), Colors.White, 6);
+                    UIStyles.AttachHoverGlow(_btnStream, Color.FromRgb(168, 85, 247), 2, 10, 0.2, 0.6);
                 }
 
                 string code = _settingsService.Settings.code;
@@ -11142,24 +11522,25 @@ namespace iMShare
                 if (_downloadGrid != null) _downloadGrid.Visibility = Visibility.Visible;
                 _lblTitle.Text = "Download";
                 _btnSwitchMode.Content = "⇄  Upload";
-                _rootBorder.BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(140, 156, 106, 222), Color.FromArgb(120, 0, 180, 216));
+                _rootBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(70, 0, 210, 245));
                 _btnSwitchMode.Style = UIStyles.CreateGradientButtonStyle(
                     new SolidColorBrush(Color.FromArgb(45, 0, 180, 216)),
                     new SolidColorBrush(Color.FromArgb(85, 0, 180, 216)),
                     new SolidColorBrush(Color.FromArgb(120, 0, 180, 216)),
-                    Color.FromRgb(0, 210, 245), 15);
-                UIStyles.AttachHoverGlow(_btnSwitchMode, Color.FromRgb(0, 210, 245), 10, 28, 0.65, 1.0);
+                    Color.FromRgb(0, 210, 245), 8);
+                UIStyles.AttachHoverGlow(_btnSwitchMode, Color.FromRgb(0, 210, 245), 4, 12, 0.30, 0.65);
 
                 if (_btnStream != null)
                 {
-                    _btnStream.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 15);
-                    UIStyles.AttachHoverGlow(_btnStream, Color.FromRgb(168, 85, 247), 6, 18, 0.4, 0.95);
+                    _btnStream.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(52, 255, 255, 255), Color.FromArgb(80, 255, 255, 255), Colors.White, 6);
+                    UIStyles.AttachHoverGlow(_btnStream, Color.FromRgb(168, 85, 247), 2, 10, 0.2, 0.6);
                 }
 
                 string saved = _settingsService.Settings.download_code ?? _settingsService.Settings.code;
                 if (!string.IsNullOrEmpty(saved))
                 {
                     if (_txtDownloadCode != null) _txtDownloadCode.Text = saved;
+                    if (_lblDownloadPlaceholder != null) _lblDownloadPlaceholder.Visibility = Visibility.Collapsed;
                     _chatService.ConnectRoom(saved, "Receiver");
                 }
 
@@ -11668,8 +12049,8 @@ namespace iMShare
                 };
                 TextBlock tbEmptySub = new TextBlock
                 {
-                    Text = "or click Upload to browse",
-                    Foreground = new SolidColorBrush(Color.FromArgb(100, 140, 155, 180)),
+                    Text = "or click Upload, or press Ctrl+V",
+                    Foreground = new SolidColorBrush(Color.FromArgb(115, 150, 165, 190)),
                     FontSize = 10.5,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     Margin = new Thickness(0, 3, 0, 0)
@@ -11967,6 +12348,24 @@ namespace iMShare
 
             string code = _settingsService.Settings.code ?? SettingsService.GenerateDefaultCode();
 
+            long rawTotalBytes = 0;
+            for (int pi = 0; pi < paths.Count; pi++)
+            {
+                try
+                {
+                    if (Directory.Exists(paths[pi])) rawTotalBytes += SettingsService.GetFolderSize(paths[pi]);
+                    else if (File.Exists(paths[pi])) rawTotalBytes += new FileInfo(paths[pi]).Length;
+                }
+                catch { }
+            }
+            _activeUploadTrace = new TransferSessionTrace(
+                "sender",
+                code,
+                CrocInstallerService.GetInstalledCrocVersion(),
+                paths.Count,
+                rawTotalBytes,
+                _settingsService.Settings.compress_before_upload);
+
             _settingsService.Settings.active_transfer = new ActiveTransferInfo
             {
                 code = code,
@@ -11997,13 +12396,13 @@ namespace iMShare
             _btnCompressToggle.Content = enabled ? "Compress: ON" : "Compress: OFF";
             if (enabled)
             {
-                _btnCompressToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(75, 168, 85, 247), Color.FromArgb(130, 168, 85, 247), Color.FromArgb(170, 168, 85, 247), Colors.White, 15);
-                UIStyles.AttachHoverGlow(_btnCompressToggle, Color.FromRgb(168, 85, 247), 8, 18, 0.45, 0.9);
+                _btnCompressToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(75, 168, 85, 247), Color.FromArgb(130, 168, 85, 247), Color.FromArgb(170, 168, 85, 247), Colors.White, 8);
+                UIStyles.AttachHoverGlow(_btnCompressToggle, Color.FromRgb(168, 85, 247), 4, 12, 0.25, 0.65);
             }
             else
             {
-                _btnCompressToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(25, 255, 255, 255), Color.FromArgb(60, 255, 255, 255), Color.FromArgb(90, 255, 255, 255), Color.FromRgb(200, 210, 225), 15);
-                UIStyles.AttachHoverGlow(_btnCompressToggle, Color.FromRgb(140, 155, 180), 4, 14, 0.25, 0.7);
+                _btnCompressToggle.Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(52, 255, 255, 255), Color.FromArgb(80, 255, 255, 255), Color.FromRgb(205, 215, 230), 8);
+                UIStyles.AttachHoverGlow(_btnCompressToggle, Color.FromRgb(140, 155, 180), 2, 10, 0.15, 0.45);
             }
         }
 
@@ -12143,7 +12542,9 @@ namespace iMShare
             if (_uploadSignalService != null && !string.IsNullOrEmpty(code))
             {
                 _uploadSignalService.ConnectRoom(code);
+                if (_uploadSignalService.IsConnected && _activeUploadTrace != null) _activeUploadTrace.MarkSignalConnected();
             }
+            if (_activeUploadTrace != null) _activeUploadTrace.RecordEvent("compress_start", rawPaths.Count + " item(s)");
 
             SetUploadProgress(0);
             if (_lblUploadSpeed != null) _lblUploadSpeed.Text = "";
@@ -12264,6 +12665,12 @@ namespace iMShare
                 string zippedSizeText = "(" + SettingsService.FormatFileSize(zippedBytes) + ")";
                 bool notifyPeer = _compressRequestedMidUpload;
                 _compressRequestedMidUpload = false;
+                var trComp = _activeUploadTrace;
+                if (trComp != null)
+                {
+                    trComp.total_bytes = zippedBytes;
+                    trComp.RecordEvent("compress_done", totalBytes + " -> " + zippedBytes);
+                }
 
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
@@ -12337,6 +12744,13 @@ namespace iMShare
         {
             if (sig == null || !_isUploadWorking || string.IsNullOrEmpty(_activeUploadCode)) return;
             if (!string.Equals(sig.role, "receiver", StringComparison.OrdinalIgnoreCase)) return;
+
+            var trSig = _activeUploadTrace;
+            if (trSig != null)
+            {
+                trSig.RecordEvent("signal_rx_" + (sig.type ?? ""), (sig.relay ?? "") + " v=" + (sig.crocVersion ?? ""));
+                if (!string.IsNullOrEmpty(sig.relay) && string.IsNullOrEmpty(trSig.peer_relay)) trSig.peer_relay = sig.relay;
+            }
 
             if (sig.type == "hello")
             {
@@ -12464,6 +12878,13 @@ namespace iMShare
                 _peerDownloadCrocVersion = sig.crocVersion;
             }
 
+            var trSig = _activeDownloadTrace;
+            if (trSig != null)
+            {
+                trSig.RecordEvent("signal_rx_" + (sig.type ?? ""), (sig.relay ?? "") + " v=" + (sig.crocVersion ?? ""));
+                if (!string.IsNullOrEmpty(sig.relay)) trSig.peer_relay = sig.relay;
+            }
+
             if (sig.type == "store_token" && !string.IsNullOrEmpty(sig.storeToken))
             {
                 _peerDownloadStoreToken = sig.storeToken;
@@ -12482,8 +12903,9 @@ namespace iMShare
             else if ((sig.type == "hello" || sig.type == "relay_update") && !string.IsNullOrEmpty(sig.relay))
             {
                 bool changed = !string.Equals(_peerDownloadRelay, sig.relay, StringComparison.OrdinalIgnoreCase);
+                bool sameAsActive = !string.IsNullOrEmpty(_activeDownloadRelay) && string.Equals(_activeDownloadRelay, sig.relay, StringComparison.OrdinalIgnoreCase);
                 _peerDownloadRelay = sig.relay;
-                if (changed && !_downloadTransferActive)
+                if (changed && !sameAsActive && !_downloadTransferActive)
                 {
                     _receiverNudgeRestart = true;
                     lock (_processLock)
@@ -12593,6 +13015,32 @@ namespace iMShare
                 _uploadSignalService.ConnectRoom(code);
             }
 
+            if (_activeUploadTrace == null || !string.Equals(_activeUploadTrace.room_hash, SessionTelemetry.ComputeRoomHash(code), StringComparison.Ordinal))
+            {
+                long estBytes = 0;
+                if (paths != null)
+                {
+                    for (int pi = 0; pi < paths.Count; pi++)
+                    {
+                        try
+                        {
+                            if (Directory.Exists(paths[pi])) estBytes += SettingsService.GetFolderSize(paths[pi]);
+                            else if (File.Exists(paths[pi])) estBytes += new FileInfo(paths[pi]).Length;
+                        }
+                        catch { }
+                    }
+                }
+                _activeUploadTrace = new TransferSessionTrace(
+                    "sender",
+                    code,
+                    CrocInstallerService.GetInstalledCrocVersion(),
+                    paths != null ? paths.Count : 0,
+                    estBytes,
+                    _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.compress_before_upload);
+            }
+            TransferSessionTrace trace = _activeUploadTrace;
+            if (_uploadSignalService != null && _uploadSignalService.IsConnected) trace.MarkSignalConnected();
+
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string crocBin = CrocInstallerService.EnsureCrocReadySync(msg => SetUploadStatus(msg, Color.FromRgb(156, 106, 222)));
@@ -12600,6 +13048,7 @@ namespace iMShare
                 {
                     crocBin = CrocInstallerService.FindCrocBinary();
                 }
+                trace.croc_version = CrocInstallerService.NormalizeVersion(CrocInstallerService.GetCrocVersionForBinary(crocBin));
 
                 int maxGlobalRetries = 8;
                 int globalRetry = 0;
@@ -12611,6 +13060,7 @@ namespace iMShare
                 {
                     bool anyPort9009;
                     var strategies = CrocProcessManager.BuildTransferStrategies(_settingsService.Settings, true, null, out anyPort9009);
+                    trace.MarkRelayProbed(CrocProcessManager.GetRelayRttSnapshotJson());
 
                     if (_peerUploadNeedsHttps)
                     {
@@ -12630,6 +13080,7 @@ namespace iMShare
                     {
                         if (_isUploadCancelled || mySessionId != _uploadSessionId) break;
                         var strategy = strategies[attempt];
+                        bool nudgedOut = false;
 
                         if (_peerUploadNeedsHttps && !strategy.UseStoreMode)
                         {
@@ -12815,6 +13266,7 @@ namespace iMShare
                             _activeUploadRelay = strategy.RelayAddress ?? "";
                             UpdateStatusPillTooltip();
                             _senderNudgeRestart = false;
+                            trace.MarkCrocSpawn(strategy.Label, _activeUploadRelay);
                             if (_uploadSignalService != null)
                             {
                                 _uploadSignalService.SendSignalAsync(new TransferSignalMessage
@@ -12851,6 +13303,7 @@ namespace iMShare
                                                 {
                                                     if (mySessionId != _uploadSessionId) return;
                                                     fullOut.AppendLine(line);
+                                                    trace.AppendRawLine(line);
                                                     AppendUploadLog(line + "\r\n");
                                                     ParseUploadProgress(line);
                                                 }
@@ -12870,6 +13323,7 @@ namespace iMShare
                                                 {
                                                     if (mySessionId != _uploadSessionId) return;
                                                     fullOut.AppendLine(line);
+                                                    trace.AppendRawLine(line);
                                                     AppendUploadLog(line + "\r\n");
                                                     ParseUploadProgress(line);
                                                 }
@@ -12882,13 +13336,14 @@ namespace iMShare
                                     tOut.Start();
                                     tErr.Start();
 
-                                    while (!proc.WaitForExit(4000))
+                                    while (!proc.WaitForExit(2000))
                                     {
                                         if (_isUploadCancelled || mySessionId != _uploadSessionId)
                                         {
                                             try { if (!proc.HasExited) proc.Kill(); } catch { }
                                             break;
                                         }
+                                        trace.MaybeUploadInterim(_settingsService.Settings.auto_upload_diagnostics);
                                         if (!_uploadTransferActive && _uploadSignalService != null)
                                         {
                                             _uploadSignalService.SendSignalAsync(new TransferSignalMessage
@@ -12909,6 +13364,7 @@ namespace iMShare
                                     }
 
                                     if (_isUploadCancelled || mySessionId != _uploadSessionId) break;
+                                    trace.RecordEvent("croc_exit", "code=" + proc.ExitCode);
 
                                     if (proc.ExitCode == 0)
                                     {
@@ -12918,7 +13374,9 @@ namespace iMShare
 
                                     if (_senderNudgeRestart)
                                     {
-                                        _senderNudgeRestart = false;
+                                        nudgedOut = true;
+                                        trace.nudge_restarts++;
+                                        trace.RecordEvent("nudge_restart", _peerUploadCrocVersion ?? "");
                                         if (!_peerUploadNeedsHttps && !string.IsNullOrEmpty(_peerUploadCrocVersion))
                                         {
                                             string matchedBin = CrocInstallerService.EnsureSpecificVersionSync(_peerUploadCrocVersion, msg => SetUploadStatus(msg, Color.FromRgb(156, 106, 222)));
@@ -12974,13 +13432,15 @@ namespace iMShare
                         }
 
                         if (transferSuccess || _isUploadCancelled || mySessionId != _uploadSessionId) break;
+                        if (nudgedOut || _senderNudgeRestart) break;
                         if (_peerUploadNeedsHttps && !strategy.UseStoreMode) continue;
                     }
 
                     if (transferSuccess || _isUploadCancelled || mySessionId != _uploadSessionId) break;
 
-                    if (_peerUploadNeedsHttps || !string.IsNullOrEmpty(peerOverrideBin))
+                    if (_senderNudgeRestart || _peerUploadNeedsHttps || !string.IsNullOrEmpty(peerOverrideBin))
                     {
+                        _senderNudgeRestart = false;
                         globalRetry++;
                         continue;
                     }
@@ -12988,7 +13448,8 @@ namespace iMShare
                     globalRetry++;
                     if (globalRetry < maxGlobalRetries && !_isUploadCancelled && mySessionId == _uploadSessionId)
                     {
-                        for (int countdown = 3; countdown >= 1; countdown--)
+                        int waitSec = globalRetry <= 2 ? 1 : 2;
+                        for (int countdown = waitSec; countdown >= 1; countdown--)
                         {
                             if (_isUploadCancelled || mySessionId != _uploadSessionId) break;
                             SetUploadStatus(string.Format("Interrupted. Auto-retrying in {0}s... ({1}/{2})", countdown, globalRetry, maxGlobalRetries), Color.FromRgb(250, 200, 80));
@@ -12996,6 +13457,9 @@ namespace iMShare
                         }
                     }
                 }
+
+                trace.Finish(transferSuccess ? "success" : (_isUploadCancelled ? "cancelled" : "failed"), 0);
+                trace.UploadAsync(_settingsService.Settings.auto_upload_diagnostics);
 
                 if (mySessionId != _uploadSessionId) return;
 
@@ -13086,6 +13550,8 @@ namespace iMShare
 
                         if (cleanLine.Contains("Code is:") || cleanLine.Contains("On the other computer"))
                         {
+                            var tr = _activeUploadTrace;
+                            if (tr != null) tr.RecordEvent("croc_waiting", _activeUploadRelay ?? "");
                             SetUploadProgress(100);
                             string codeVal = _settingsService.Settings.code ?? "";
                             if (cleanLine.Contains("Code is:"))
@@ -13103,6 +13569,24 @@ namespace iMShare
                         if (cleanLine.StartsWith("Sending (->") || cleanLine.IndexOf("opening transfer channels", StringComparison.OrdinalIgnoreCase) >= 0 || cleanLine.IndexOf("authenticating code", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             _uploadTransferActive = true;
+                            var tr = _activeUploadTrace;
+                            if (tr != null)
+                            {
+                                if (cleanLine.StartsWith("Sending (->"))
+                                {
+                                    tr.MarkPeerConnect();
+                                    tr.RecordEvent("croc_channels_open", cleanLine);
+                                }
+                                else if (cleanLine.IndexOf("authenticating code", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    tr.MarkPeerConnect();
+                                    tr.RecordEvent("croc_authenticating", cleanLine);
+                                }
+                                else
+                                {
+                                    tr.MarkPeerConnect();
+                                }
+                            }
                             SetUploadStatus("Receiver connected!", Color.FromRgb(74, 222, 128), "Transferring data to peer...", "⚡", true);
                             return;
                         }
@@ -13178,6 +13662,11 @@ namespace iMShare
                             int pIdx = (progM.Groups[2].Success && int.TryParse(progM.Groups[2].Value, out pct)) ? 2 : 1;
                             if (int.TryParse(progM.Groups[pIdx].Value, out pct))
                             {
+                                if (pct > 0)
+                                {
+                                    var tr = _activeUploadTrace;
+                                    if (tr != null) tr.MarkFirstByte();
+                                }
                                 SetUploadProgress(pct);
                             }
                             string info = progM.Groups[3].Success ? progM.Groups[3].Value.Trim() : (progM.Groups[2].Success ? progM.Groups[2].Value.Trim() : "");
@@ -13492,6 +13981,15 @@ namespace iMShare
             }
 
             int mySessionId = Interlocked.Increment(ref _downloadSessionId);
+            TransferSessionTrace trace = new TransferSessionTrace(
+                "receiver",
+                code,
+                CrocInstallerService.GetInstalledCrocVersion(),
+                0,
+                0,
+                false);
+            _activeDownloadTrace = trace;
+            if (_downloadSignalService != null && _downloadSignalService.IsConnected) trace.MarkSignalConnected();
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -13500,6 +13998,7 @@ namespace iMShare
                 {
                     crocBin = CrocInstallerService.FindCrocBinary();
                 }
+                trace.croc_version = CrocInstallerService.NormalizeVersion(CrocInstallerService.GetCrocVersionForBinary(crocBin));
 
                 if (_downloadSignalService != null)
                 {
@@ -13509,6 +14008,14 @@ namespace iMShare
                         role = "receiver",
                         crocVersion = CrocInstallerService.GetCrocVersionForBinary(crocBin)
                     });
+                }
+
+                // Wait up to 1600ms for sender's relay hello/replay from WebSocket before spawning croc
+                for (int w = 0; w < 64; w++)
+                {
+                    if (_isDownloadCancelled || mySessionId != _downloadSessionId) break;
+                    if (!string.IsNullOrEmpty(_peerDownloadRelay) || !string.IsNullOrEmpty(_peerDownloadStoreToken)) break;
+                    Thread.Sleep(25);
                 }
 
                 int maxGlobalRetries = 8;
@@ -13624,6 +14131,8 @@ namespace iMShare
 
                     bool anyPort9009;
                     var strategies = CrocProcessManager.BuildTransferStrategies(_settingsService.Settings, false, _peerDownloadRelay, out anyPort9009);
+                    trace.MarkRelayProbed(CrocProcessManager.GetRelayRttSnapshotJson());
+                    if (!string.IsNullOrEmpty(_peerDownloadRelay)) trace.peer_relay = _peerDownloadRelay;
 
                     if (!anyPort9009 && string.IsNullOrEmpty(_peerDownloadStoreToken) && _downloadSignalService != null)
                     {
@@ -13656,6 +14165,7 @@ namespace iMShare
                         if (!string.IsNullOrEmpty(_peerDownloadStoreToken)) break;
 
                         var strategy = strategies[attempt];
+                        bool nudgedOut = false;
 
                         if (globalRetry > 0 || attempt > 0)
                         {
@@ -13691,6 +14201,7 @@ namespace iMShare
                             CrocProcessManager.ApplyProxyEnvironment(psi, strategy.ClearProxyEnv);
                             _activeDownloadRelay = strategy.RelayAddress ?? "";
                             UpdateStatusPillTooltip();
+                            trace.MarkCrocSpawn(strategy.Label, _activeDownloadRelay);
 
                             StringBuilder fullOut = new StringBuilder();
                             _receiverNudgeRestart = false;
@@ -13718,6 +14229,7 @@ namespace iMShare
                                                 {
                                                     if (mySessionId != _downloadSessionId) return;
                                                     fullOut.AppendLine(line);
+                                                    trace.AppendRawLine(line);
                                                     AppendDownloadLog(line + "\r\n");
                                                     ParseDownloadProgress(line, ref downloadedName, ref downloadedSize, ref downloadedPath);
                                                 }
@@ -13737,6 +14249,7 @@ namespace iMShare
                                                 {
                                                     if (mySessionId != _downloadSessionId) return;
                                                     fullOut.AppendLine(line);
+                                                    trace.AppendRawLine(line);
                                                     AppendDownloadLog(line + "\r\n");
                                                     ParseDownloadProgress(line, ref downloadedName, ref downloadedSize, ref downloadedPath);
                                                 }
@@ -13749,20 +14262,22 @@ namespace iMShare
                                     tOut.Start();
                                     tErr.Start();
 
-                                    while (!proc.WaitForExit(4000))
+                                    while (!proc.WaitForExit(2000))
                                     {
                                         if (_isDownloadCancelled || mySessionId != _downloadSessionId)
                                         {
                                             try { if (!proc.HasExited) proc.Kill(); } catch { }
                                             break;
                                         }
+                                        trace.MaybeUploadInterim(_settingsService.Settings.auto_upload_diagnostics);
                                         if (!_downloadTransferActive && _downloadSignalService != null)
                                         {
                                             _downloadSignalService.SendSignalAsync(new TransferSignalMessage
                                             {
                                                 type = "hello",
                                                 role = "receiver",
-                                                crocVersion = CrocInstallerService.GetCrocVersionForBinary(crocBin)
+                                                crocVersion = CrocInstallerService.GetCrocVersionForBinary(crocBin),
+                                                relay = _activeDownloadRelay ?? ""
                                             });
                                         }
                                     }
@@ -13775,6 +14290,7 @@ namespace iMShare
                                     }
 
                                     if (_isDownloadCancelled || mySessionId != _downloadSessionId) break;
+                                    trace.RecordEvent("croc_exit", "code=" + proc.ExitCode);
 
                                     if (proc.ExitCode == 0)
                                     {
@@ -13789,7 +14305,9 @@ namespace iMShare
 
                                     if (_receiverNudgeRestart)
                                     {
-                                        _receiverNudgeRestart = false;
+                                        nudgedOut = true;
+                                        trace.nudge_restarts++;
+                                        trace.RecordEvent("nudge_restart", _peerDownloadRelay ?? "");
                                         break;
                                     }
 
@@ -13840,7 +14358,7 @@ namespace iMShare
                         }
 
                         if (transferSuccess || _isDownloadCancelled || mySessionId != _downloadSessionId) break;
-                        if (!string.IsNullOrEmpty(_peerDownloadStoreToken) || _receiverNudgeRestart) break;
+                        if (nudgedOut || !string.IsNullOrEmpty(_peerDownloadStoreToken) || _receiverNudgeRestart) break;
                     }
 
                     if (transferSuccess || _isDownloadCancelled || mySessionId != _downloadSessionId) break;
@@ -13848,6 +14366,7 @@ namespace iMShare
                     if (!string.IsNullOrEmpty(_peerDownloadStoreToken) || _receiverNudgeRestart)
                     {
                         _receiverNudgeRestart = false;
+                        globalRetry++;
                         continue;
                     }
 
@@ -13921,7 +14440,8 @@ namespace iMShare
                     globalRetry++;
                     if (globalRetry < maxGlobalRetries && !_isDownloadCancelled && mySessionId == _downloadSessionId)
                     {
-                        for (int countdown = 3; countdown >= 1; countdown--)
+                        int waitSec = globalRetry <= 2 ? 1 : 2;
+                        for (int countdown = waitSec; countdown >= 1; countdown--)
                         {
                             if (_isDownloadCancelled || mySessionId != _downloadSessionId) break;
                             SetDownloadStatus(string.Format("Waiting for sender to send file... ({0}s)", countdown), Color.FromRgb(250, 200, 80));
@@ -13929,6 +14449,19 @@ namespace iMShare
                         }
                     }
                 }
+
+                long rxBytes = 0;
+                try
+                {
+                    if (!string.IsNullOrEmpty(downloadedPath))
+                    {
+                        if (File.Exists(downloadedPath)) rxBytes = new FileInfo(downloadedPath).Length;
+                        else if (Directory.Exists(downloadedPath)) rxBytes = SettingsService.GetFolderSize(downloadedPath);
+                    }
+                }
+                catch { }
+                trace.Finish(transferSuccess ? "success" : (_isDownloadCancelled ? "cancelled" : "failed"), rxBytes);
+                trace.UploadAsync(_settingsService.Settings.auto_upload_diagnostics);
 
                 if (mySessionId != _downloadSessionId) return;
 
@@ -13999,6 +14532,8 @@ namespace iMShare
 
                 if (cleanLine.IndexOf("looking for sender", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
+                    var tr = _activeDownloadTrace;
+                    if (tr != null) tr.RecordEvent("croc_looking_sender", _activeDownloadRelay ?? "");
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         try { SetDownloadStatus("Looking for sender...", Color.FromRgb(0, 180, 216), "Contacting relay server...", "📡", true); } catch { }
@@ -14008,6 +14543,8 @@ namespace iMShare
 
                 if (cleanLine.IndexOf("waiting for sender", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
+                    var tr = _activeDownloadTrace;
+                    if (tr != null) tr.RecordEvent("croc_waiting", _activeDownloadRelay ?? "");
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         try { SetDownloadStatus("Waiting for sender...", Color.FromRgb(250, 200, 80), "Pairing with sender's code...", "⏳", true); } catch { }
@@ -14018,6 +14555,8 @@ namespace iMShare
                 if (cleanLine.IndexOf("authenticating code", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     _downloadTransferActive = true;
+                    var tr = _activeDownloadTrace;
+                    if (tr != null) tr.MarkPeerConnect();
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         try { SetDownloadStatus("Authenticating...", Color.FromRgb(156, 106, 222), "Verifying security keys...", "🔒", true); } catch { }
@@ -14028,6 +14567,8 @@ namespace iMShare
                 if (cleanLine.IndexOf("opening transfer channels", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     _downloadTransferActive = true;
+                    var tr = _activeDownloadTrace;
+                    if (tr != null) { tr.MarkPeerConnect(); tr.RecordEvent("croc_channels_open", cleanLine); }
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         try { SetDownloadStatus("Opening channels...", Color.FromRgb(74, 222, 128), "Connecting transfer sockets...", "⚡", true); } catch { }
@@ -14038,6 +14579,8 @@ namespace iMShare
                 if (cleanLine.IndexOf("waiting for file list", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     _downloadTransferActive = true;
+                    var tr = _activeDownloadTrace;
+                    if (tr != null) tr.RecordEvent("croc_file_list", "");
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         try { SetDownloadStatus("Preparing files...", Color.FromRgb(0, 180, 216), "Receiving file manifest...", "📥", true); } catch { }
@@ -14133,7 +14676,15 @@ namespace iMShare
                 {
                     int p;
                     int pIdx = (progM.Groups[2].Success && int.TryParse(progM.Groups[2].Value, out p)) ? 2 : 1;
-                    if (int.TryParse(progM.Groups[pIdx].Value, out p)) foundPct = p;
+                    if (int.TryParse(progM.Groups[pIdx].Value, out p))
+                    {
+                        foundPct = p;
+                        if (p > 0)
+                        {
+                            var tr = _activeDownloadTrace;
+                            if (tr != null) tr.MarkFirstByte();
+                        }
+                    }
 
                     string info = progM.Groups[3].Success ? progM.Groups[3].Value.Trim() : (progM.Groups[2].Success ? progM.Groups[2].Value.Trim() : "");
                     if (info.Contains(","))
@@ -15396,6 +15947,7 @@ namespace iMShare
         private TextBlock _lblAppVersion;
         private TextBlock _lblAppUpdateStatus;
         private Button _btnUpdateApp;
+        private CheckBox _chkAutoTelemetry;
 
         // Stream & Remote Control Settings Controls
         private TextBox _txtPanicShortcut;
@@ -15841,8 +16393,17 @@ namespace iMShare
             StackPanel spDebugInfo = new StackPanel();
             TextBlock lblDebugTitle = new TextBlock { Text = "Diagnostics & Logs", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 0, 0, 2) };
             TextBlock lblDebugDesc = new TextBlock { Text = "Inspect real-time transfer output & errors", Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 160, 175)), FontSize = 11 };
+            _chkAutoTelemetry = new CheckBox
+            {
+                Content = "Auto-upload session diagnostics (Beta)",
+                IsChecked = _settingsService.Settings.auto_upload_diagnostics,
+                Foreground = new SolidColorBrush(Color.FromRgb(200, 215, 235)),
+                FontSize = 10.5,
+                Margin = new Thickness(0, 6, 0, 0)
+            };
             spDebugInfo.Children.Add(lblDebugTitle);
             spDebugInfo.Children.Add(lblDebugDesc);
+            spDebugInfo.Children.Add(_chkAutoTelemetry);
 
             Button btnOpenLogs = new Button
             {
@@ -16064,6 +16625,10 @@ namespace iMShare
                 if (_cbStreamQuality != null)
                 {
                     _settingsService.Settings.stream_default_quality = _cbStreamQuality.SelectedIndex;
+                }
+                if (_chkAutoTelemetry != null)
+                {
+                    _settingsService.Settings.auto_upload_diagnostics = _chkAutoTelemetry.IsChecked == true;
                 }
 
                 AppLogger.Log("SettingsDialog: Saved settings (UploadCode: " + _settingsService.Settings.code + ", CustomDir: " + _settingsService.Settings.custom_download_dir + ", Relay: " + _settingsService.Settings.custom_relay_server + ", StreamConsent: " + _settingsService.Settings.stream_require_consent + ")");

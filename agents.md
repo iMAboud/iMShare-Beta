@@ -121,9 +121,10 @@ dev/
 - `MessageReceived` event → dispatches incoming chat messages
 - `StatusChanged` event → reports Connected/Connecting/Reconnecting/Offline
 
-### `TransferSignalService`
-- Dedicated silent signaling channel on `wss://ntfy.sh/imshare_sig_{room}/ws` / `https://ntfy.sh/imshare_sig_{room}`
-- Exchanges `hello`, `relay_update`, `need_https`, `store_token`, `compressing_reupload`, and `reupload_compressed` payloads (with 4s waiting heartbeats) without polluting chat UI
+### `TransferSignalService` & `SessionTelemetry`
+- Dedicated silent signaling channel on `wss://ntfy.sh/imshare_sig_{room}/ws?since=60s` / `https://ntfy.sh/imshare_sig_{room}`
+- Exchanges `hello`, `relay_update`, `need_https`, `store_token`, `compressing_reupload`, and `reupload_compressed` payloads (with 2s waiting heartbeats & 1.6s receiver pre-spawn relay lock) without polluting chat UI
+- `SessionTelemetry` / `TransferSessionTrace`: uploads anonymized paired `sender`/`receiver` phase timings (`room_hash` SHA-256 prefix, UTC timestamps, milestone events, filtered `raw_log`) to Cloudflare D1 via Worker `imshare-telemetry.a-boby14.workers.dev/ingest`
 
 ---
 
