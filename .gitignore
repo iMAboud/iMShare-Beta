@@ -1,0 +1,8 @@
+*.exe
+*.zip
+*.old.*
+*.tmp
+BuildInfo.cs
+log.txt
+1log.txt
+sandbox.txt

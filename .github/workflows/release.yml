@@ -1,0 +1,95 @@
+name: Build and Release iMShare Beta
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stamp version and compile iMShare.exe
+        shell: powershell
+        run: |
+          $tag = "beta-$env:GITHUB_RUN_NUMBER"
+          Write-Host "Building $tag..."
+
+          Set-Content -Path "BuildInfo.cs" -Value "[assembly: System.Reflection.AssemblyInformationalVersion(`"$tag`")]" -Encoding UTF8
+
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          }
+          if (-not (Test-Path $csc)) {
+            throw "csc.exe not found on runner."
+          }
+
+          function Find-FrameworkDll($name) {
+            $candidates = @(
+              "C:\Windows\Microsoft.NET\assembly\GAC_64\$name",
+              "C:\Windows\Microsoft.NET\assembly\GAC_32\$name",
+              "C:\Windows\Microsoft.NET\assembly\GAC_MSIL\$name"
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path $dir) {
+                $found = Get-ChildItem -Path $dir -Recurse -Filter "$name.dll" | Select-Object -First 1
+                if ($found) { return $found.FullName }
+              }
+            }
+            $wpf = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\$name.dll"
+            if (Test-Path $wpf) { return $wpf }
+            $fx = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\$name.dll"
+            if (Test-Path $fx) { return $fx }
+            throw "Required assembly not found: $name.dll"
+          }
+
+          $refs = @(
+            (Find-FrameworkDll "PresentationCore"),
+            (Find-FrameworkDll "PresentationFramework"),
+            (Find-FrameworkDll "WindowsBase"),
+            (Find-FrameworkDll "System.Xaml"),
+            (Find-FrameworkDll "System.IO.Compression.FileSystem")
+          )
+
+          $rsp = @(
+            "/target:winexe",
+            "/out:iMShare.exe",
+            "/win32icon:imshare.ico"
+          )
+          foreach ($r in $refs) {
+            $rsp += "/r:`"$r`""
+          }
+          $rsp += "iMShare.cs"
+          $rsp += "BuildInfo.cs"
+
+          $rspPath = Join-Path $env:TEMP "imshare_ci_build.rsp"
+          Set-Content -Path $rspPath -Value $rsp -Encoding UTF8
+          & $csc "@$rspPath"
+          if ($LASTEXITCODE -ne 0) {
+            throw "csc.exe failed with exit code $LASTEXITCODE"
+          }
+
+          if (-not (Test-Path "iMShare.exe") -or (Get-Item "iMShare.exe").Length -lt 102400) {
+            throw "Compiled iMShare.exe is missing or unexpectedly small."
+          }
+
+          Compress-Archive -Path "iMShare.exe" -DestinationPath "iMShare-Beta.zip" -Force
+          Write-Output "TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $commitMsg = git log -1 --pretty=%s
+          $notes = "Automated beta build from commit ``$shortSha``: $commitMsg`n`nRun ``iMShare.exe`` or click **Update** inside the app to update and relaunch automatically."
+          gh release create "$env:TAG" iMShare.exe iMShare-Beta.zip --title "iMShare $env:TAG" --notes "$notes" --latest
