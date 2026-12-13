@@ -4,12 +4,14 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -322,6 +324,32 @@ namespace iMShare
                 e.Handled = true;
             };
 
+            string ipcKey = GetPerUserIpcKey();
+            bool createdMutex = false;
+            Mutex siMutex = null;
+            try
+            {
+                siMutex = new Mutex(true, "Local\\iMShare_SI_" + ipcKey, out createdMutex);
+            }
+            catch
+            {
+                createdMutex = true;
+            }
+
+            string pipeName = "iMShare_Pipe_" + ipcKey;
+            if (!createdMutex)
+            {
+                if (TryForwardToRunningInstance(pipeName, startMode, downloadTargetDir, filesToUpload))
+                {
+                    AppLogger.Log("Forwarded CLI args to active instance; exiting.");
+                    try { if (siMutex != null) siMutex.Dispose(); } catch { }
+                    return;
+                }
+            }
+
+            var mainWindow = new MainWindow(startMode, filesToUpload, downloadTargetDir);
+            StartIpcPipeServer(pipeName, mainWindow);
+
             app.Exit += (s, e) =>
             {
                 try
@@ -333,7 +361,91 @@ namespace iMShare
             };
 
             AppLogger.Log("Starting MainWindow (Mode: " + startMode + ", Initial Files: " + filesToUpload.Count + ", DownloadDir: " + (downloadTargetDir ?? "default") + ")...");
-            app.Run(new MainWindow(startMode, filesToUpload, downloadTargetDir));
+            app.Run(mainWindow);
+            GC.KeepAlive(siMutex);
+        }
+
+        private class IpcLaunchPayload
+        {
+            public string mode { get; set; }
+            public string download_dir { get; set; }
+            public List<string> files { get; set; }
+        }
+
+        private static string GetPerUserIpcKey()
+        {
+            try
+            {
+                var id = WindowsIdentity.GetCurrent();
+                string raw = (id != null && id.User != null) ? id.User.Value : Environment.UserName;
+                return Regex.Replace(raw ?? "user", "[^A-Za-z0-9_]", "_");
+            }
+            catch
+            {
+                return "default";
+            }
+        }
+
+        private static bool TryForwardToRunningInstance(string pipeName, string startMode, string downloadTargetDir, List<string> filesToUpload)
+        {
+            try
+            {
+                var payload = new IpcLaunchPayload
+                {
+                    mode = startMode ?? "download",
+                    download_dir = downloadTargetDir ?? "",
+                    files = filesToUpload ?? new List<string>()
+                };
+                string json = new JavaScriptSerializer().Serialize(payload);
+                using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out))
+                {
+                    client.Connect(1200);
+                    byte[] data = Encoding.UTF8.GetBytes(json);
+                    client.Write(data, 0, data.Length);
+                    client.Flush();
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void StartIpcPipeServer(string pipeName, MainWindow mainWindow)
+        {
+            var t = new Thread(() =>
+            {
+                var serializer = new JavaScriptSerializer();
+                while (true)
+                {
+                    try
+                    {
+                        using (var server = new NamedPipeServerStream(pipeName, PipeDirection.In, 4, PipeTransmissionMode.Byte, PipeOptions.None))
+                        {
+                            server.WaitForConnection();
+                            using (var reader = new StreamReader(server, Encoding.UTF8))
+                            {
+                                string json = reader.ReadToEnd();
+                                if (!string.IsNullOrEmpty(json))
+                                {
+                                    var p = serializer.Deserialize<IpcLaunchPayload>(json);
+                                    if (p != null && mainWindow != null)
+                                    {
+                                        mainWindow.HandleForwardedCliLaunch(p.mode, p.download_dir, p.files);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        Thread.Sleep(250);
+                    }
+                }
+            })
+            { IsBackground = true };
+            t.Start();
         }
 
         private static string CleanPathArg(string raw)
@@ -482,6 +594,7 @@ namespace iMShare
         public string full_file_path { get; set; }
         public double completion_time { get; set; }
         public double? not_found_since { get; set; }
+        public string sender_code { get; set; }
 
         public DownloadHistoryItem()
         {
@@ -525,8 +638,10 @@ namespace iMShare
         public List<DownloadHistoryItem> download_history { get; set; }
         public ActiveTransferInfo active_transfer { get; set; }
         public bool compress_before_upload { get; set; }
+        public bool auto_zip_large_batches { get; set; }
         public bool auto_upload_diagnostics { get; set; }
         public bool show_toast_notifications { get; set; }
+        public bool play_notification_sound { get; set; }
         public string download_conflict_policy { get; set; }
 
         public AppSettings()
@@ -534,8 +649,10 @@ namespace iMShare
             friends = new List<FriendItem>();
             download_history = new List<DownloadHistoryItem>();
             compress_before_upload = false;
+            auto_zip_large_batches = true;
             auto_upload_diagnostics = true;
             show_toast_notifications = true;
+            play_notification_sound = true;
             download_conflict_policy = "overwrite";
         }
     }
@@ -546,6 +663,7 @@ namespace iMShare
         public string FilePath { get; set; }
         public string DisplayName { get; set; }
         public string FileSizeText { get; set; }
+        public long FileSizeBytes { get; set; }
         public bool IsDirectory { get; set; }
         public ImageSource IconSource { get; set; }
 
@@ -1967,7 +2085,13 @@ namespace iMShare
 
         public static void ApplyProxyEnvironment(ProcessStartInfo psi, bool clearProxyEnv)
         {
-            if (psi == null || !clearProxyEnv) return;
+            if (psi == null) return;
+            try
+            {
+                psi.EnvironmentVariables["CROC_NO_UPDATE_CHECK"] = "1";
+            }
+            catch { }
+            if (!clearProxyEnv) return;
             try
             {
                 var keysToRemove = new List<string>();
@@ -3977,6 +4101,11 @@ namespace iMShare
         private TextBlock _lblDownloadPlaceholder;
         private TextBlock _lblUploadFileSize;
         private Button _btnClearUpload;
+        private Button _btnRetryUpload;
+        private Button _btnCancelActiveUpload;
+        private Button _btnRetryDownload;
+        private Button _btnCancelDownload;
+        private Button _btnQuickSaveFriend;
         private Border _pbUploadTrack;
         private Border _pbUploadFill;
         private TextBlock _lblUploadETA;
@@ -4037,11 +4166,15 @@ namespace iMShare
         private string _activeDownloadCode = null;
         private readonly string _localSessionInstanceId = Guid.NewGuid().ToString("N");
 
-        private readonly string _explicitDownloadDir;
+        private string _explicitDownloadDir;
         private string _lastDownloadedTargetPath = null;
+        private string _lastFailedDownloadCode = null;
+        private readonly List<string> _lastFailedUploadPaths = new List<string>();
         private readonly Dictionary<string, Ellipse> _friendStatusDots = new Dictionary<string, Ellipse>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, StackPanel> _friendNodes = new Dictionary<string, StackPanel>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _onlineFriendCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _previousOnlineFriendCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool _hasDoneInitialFriendPoll = false;
         private long _lastFriendPollTick = 0;
         private int _friendPollInFlight = 0;
 
@@ -4638,6 +4771,30 @@ namespace iMShare
             topActionBar.Children.Add(codeCapsule);
             Grid.SetColumn(codeCapsule, 0);
 
+            _btnRetryUpload = new Button
+            {
+                Content = "↻ Retry",
+                Height = 26,
+                Padding = new Thickness(12, 0, 12, 0),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed,
+                ToolTip = "Retry last failed upload",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(45, 250, 200, 80), Color.FromArgb(85, 250, 200, 80), Color.FromArgb(120, 250, 200, 80), Color.FromRgb(255, 225, 130), 13)
+            };
+            _btnRetryUpload.Click += (s, e) =>
+            {
+                if (_lastFailedUploadPaths.Count > 0)
+                {
+                    _btnRetryUpload.Visibility = Visibility.Collapsed;
+                    AddPathsToUploadQueue(new List<string>(_lastFailedUploadPaths));
+                }
+            };
+            topActionBar.Children.Add(_btnRetryUpload);
+            Grid.SetColumn(_btnRetryUpload, 1);
+
             // Right: Single Grouped Utility Capsule ([Compress] [Merge] [Clear])
             Border toolsCapsule = new Border
             {
@@ -4715,6 +4872,7 @@ namespace iMShare
             gActiveTitles.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             gActiveTitles.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             gActiveTitles.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            gActiveTitles.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             _borderUploadThumb = new Border
             {
@@ -4755,12 +4913,26 @@ namespace iMShare
                 Margin = new Thickness(10, 0, 0, 0)
             };
 
+            _btnCancelActiveUpload = new Button
+            {
+                Content = UIStyles.CreateCloseIcon(new SolidColorBrush(Color.FromRgb(235, 150, 150)), 10),
+                Width = 24,
+                Height = 24,
+                Margin = new Thickness(8, 0, 0, 0),
+                ToolTip = "Cancel active upload",
+                VerticalAlignment = VerticalAlignment.Center,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(120, 230, 70, 70), Color.FromArgb(170, 230, 70, 70), Colors.White, 12)
+            };
+            _btnCancelActiveUpload.Click += (s, e) => ClearUpload();
+
             gActiveTitles.Children.Add(_borderUploadThumb);
             Grid.SetColumn(_borderUploadThumb, 0);
             gActiveTitles.Children.Add(_lblUploadFileName);
             Grid.SetColumn(_lblUploadFileName, 1);
             gActiveTitles.Children.Add(_lblUploadFileSize);
             Grid.SetColumn(_lblUploadFileSize, 2);
+            gActiveTitles.Children.Add(_btnCancelActiveUpload);
+            Grid.SetColumn(_btnCancelActiveUpload, 3);
 
             _pbUploadTrack = new Border
             {
@@ -5047,22 +5219,42 @@ namespace iMShare
                 FontSize = 11.5,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            _btnCancelDownload = new Button
+            {
+                Content = UIStyles.CreateCloseIcon(new SolidColorBrush(Color.FromRgb(235, 150, 150)), 9.5),
+                Width = 22,
+                Height = 22,
+                Margin = new Thickness(8, 0, 0, 0),
+                ToolTip = "Cancel download",
+                VerticalAlignment = VerticalAlignment.Center,
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(120, 230, 70, 70), Color.FromArgb(170, 230, 70, 70), Colors.White, 11)
+            };
+            _btnCancelDownload.Click += (s, e) => ClearDownload(false);
+
             _spDownloadLiveInfo.Children.Add(_lblDownloadPercent);
             _spDownloadLiveInfo.Children.Add(_lblDownloadSpeed);
             _spDownloadLiveInfo.Children.Add(_lblDownloadETA);
+            _spDownloadLiveInfo.Children.Add(_btnCancelDownload);
             dlTopStrip.Children.Add(_spDownloadLiveInfo);
             Grid.SetColumn(_spDownloadLiveInfo, 2);
+
+            StackPanel spDlTopCenter = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
 
             _downloadSuccessCard = new Border
             {
                 Height = 28,
-                MaxWidth = 340,
-                CornerRadius = new CornerRadius(8),
+                MaxWidth = 280,
+                CornerRadius = new CornerRadius(14),
                 Background = new SolidColorBrush(Color.FromArgb(48, 52, 211, 153)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(120, 52, 211, 153)),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(11, 0, 11, 0),
-                Margin = new Thickness(8, 0, 8, 0),
+                Margin = new Thickness(4, 0, 4, 0),
                 Visibility = Visibility.Collapsed,
                 Opacity = 0,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -5085,8 +5277,55 @@ namespace iMShare
             spDlSucc.Children.Add(tbDlSuccIcon);
             spDlSucc.Children.Add(_lblDownloadSuccessText);
             _downloadSuccessCard.Child = spDlSucc;
-            dlTopStrip.Children.Add(_downloadSuccessCard);
-            Grid.SetColumn(_downloadSuccessCard, 1);
+
+            _btnQuickSaveFriend = new Button
+            {
+                Content = "+ Friend",
+                Height = 26,
+                Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(4, 0, 4, 0),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Visibility = Visibility.Collapsed,
+                ToolTip = "Save sender code as friend",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 0, 210, 245), Color.FromArgb(80, 0, 210, 245), Color.FromArgb(120, 0, 210, 245), Color.FromRgb(140, 240, 255), 13)
+            };
+            _btnQuickSaveFriend.Click += (s, e) =>
+            {
+                string saveCode = _btnQuickSaveFriend.Tag as string;
+                if (!string.IsNullOrEmpty(saveCode))
+                {
+                    _btnQuickSaveFriend.Visibility = Visibility.Collapsed;
+                    OpenFriendModal(new FriendItem { download_code = saveCode });
+                }
+            };
+
+            _btnRetryDownload = new Button
+            {
+                Content = "↻ Retry",
+                Height = 26,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(4, 0, 4, 0),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Visibility = Visibility.Collapsed,
+                ToolTip = "Retry last failed receive",
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(45, 250, 200, 80), Color.FromArgb(85, 250, 200, 80), Color.FromArgb(120, 250, 200, 80), Color.FromRgb(255, 225, 130), 13)
+            };
+            _btnRetryDownload.Click += (s, e) =>
+            {
+                if (!string.IsNullOrEmpty(_lastFailedDownloadCode))
+                {
+                    _btnRetryDownload.Visibility = Visibility.Collapsed;
+                    StartDownloadWithCode(_lastFailedDownloadCode, false);
+                }
+            };
+
+            spDlTopCenter.Children.Add(_downloadSuccessCard);
+            spDlTopCenter.Children.Add(_btnQuickSaveFriend);
+            spDlTopCenter.Children.Add(_btnRetryDownload);
+            dlTopStrip.Children.Add(spDlTopCenter);
+            Grid.SetColumn(spDlTopCenter, 1);
 
             hubMainGrid.Children.Add(dlTopStrip);
             Grid.SetRow(dlTopStrip, 0);
@@ -5307,31 +5546,200 @@ namespace iMShare
             _downloadGrid.Children.Add(hubMainGrid);
         }
 
-        private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+        private bool IsSavedFriendCode(string code)
         {
-            if (_currentMode == "upload" && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control && e.Key == Key.V)
+            if (string.IsNullOrWhiteSpace(code) || _settingsService == null || _settingsService.Settings == null || _settingsService.Settings.friends == null)
+                return false;
+            string norm = code.Trim();
+            for (int i = 0; i < _settingsService.Settings.friends.Count; i++)
             {
-                if (!(Keyboard.FocusedElement is TextBoxBase) && !(Keyboard.FocusedElement is PasswordBox))
+                var f = _settingsService.Settings.friends[i];
+                if (f != null && string.Equals((f.download_code ?? "").Trim(), norm, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private void PlaySoftNotificationCue()
+        {
+            if (_settingsService == null || _settingsService.Settings == null || !_settingsService.Settings.play_notification_sound)
+                return;
+            try { System.Media.SystemSounds.Asterisk.Play(); } catch { }
+        }
+
+        private static bool ShouldAutoZipBatch(List<string> paths)
+        {
+            if (paths == null || paths.Count == 0) return false;
+            int fileCount = 0;
+            var stack = new Stack<string>();
+            for (int i = 0; i < paths.Count; i++)
+            {
+                string p = paths[i];
+                if (File.Exists(p))
+                {
+                    fileCount++;
+                    if (fileCount > 5) return true;
+                }
+                else if (Directory.Exists(p))
+                {
+                    stack.Push(p);
+                }
+            }
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
+                {
+                    foreach (var f in Directory.EnumerateFiles(dir))
+                    {
+                        fileCount++;
+                        if (fileCount > 5) return true;
+                    }
+                    foreach (var sub in Directory.EnumerateDirectories(dir))
+                    {
+                        stack.Push(sub);
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        public void HandleForwardedCliLaunch(string startMode, string downloadTargetDir, List<string> files)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
                 {
                     try
                     {
-                        if (Clipboard.ContainsFileDropList())
+                        if (!string.IsNullOrEmpty(downloadTargetDir) && Directory.Exists(downloadTargetDir))
                         {
-                            var drop = Clipboard.GetFileDropList();
-                            var pasted = new List<string>();
-                            foreach (string p in drop)
-                            {
-                                if (!string.IsNullOrEmpty(p)) pasted.Add(p);
-                            }
-                            if (pasted.Count > 0)
-                            {
-                                AddPathsToUploadQueue(pasted);
-                                e.Handled = true;
-                                return;
-                            }
+                            _explicitDownloadDir = downloadTargetDir;
+                            UpdateDownloadDestLabel();
+                        }
+
+                        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+                        Activate();
+                        Topmost = true;
+                        Topmost = false;
+
+                        if (files != null && files.Count > 0)
+                        {
+                            SwitchMode("upload");
+                            AddPathsToUploadQueue(files);
+                        }
+                        else if (!string.IsNullOrEmpty(startMode))
+                        {
+                            SwitchMode(startMode);
                         }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        AppLogger.LogException("HandleForwardedCliLaunch", ex);
+                    }
+                }));
+            }
+            catch { }
+        }
+
+        public bool TryPasteFromClipboard()
+        {
+            if (_currentMode == "download")
+            {
+                try
+                {
+                    if (Clipboard.ContainsText())
+                    {
+                        string clipText = (Clipboard.GetText() ?? "").Trim();
+                        if (clipText.Length >= 6 && clipText.Length <= 80 && !clipText.Contains("\n") && !clipText.Contains("\r") && !clipText.Contains(" "))
+                        {
+                            if (_txtDownloadCode != null) _txtDownloadCode.Text = clipText;
+                            SetDownloadStatus("Code pasted!", Color.FromRgb(0, 210, 245), "Press Enter to download", "📋", false);
+                            ScheduleStatusReset(3);
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+                return false;
+            }
+
+            if (_currentMode == "upload")
+            {
+                try
+                {
+                    if (Clipboard.ContainsFileDropList())
+                    {
+                        var drop = Clipboard.GetFileDropList();
+                        var pasted = new List<string>();
+                        foreach (string p in drop)
+                        {
+                            if (!string.IsNullOrEmpty(p)) pasted.Add(p);
+                        }
+                        if (pasted.Count > 0)
+                        {
+                            AddPathsToUploadQueue(pasted);
+                            return true;
+                        }
+                    }
+
+                    if (Clipboard.ContainsImage())
+                    {
+                        BitmapSource bmp = Clipboard.GetImage();
+                        if (bmp != null)
+                        {
+                            string shotPath = Path.Combine(Path.GetTempPath(), "iMShare_Screenshot_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".png");
+                            using (var fs = File.Create(shotPath))
+                            {
+                                var encoder = new PngBitmapEncoder();
+                                encoder.Frames.Add(BitmapFrame.Create(bmp));
+                                encoder.Save(fs);
+                            }
+                            lock (_tempFilesToDelete) { _tempFilesToDelete.Add(shotPath); }
+                            SetUploadStatus("Screenshot pasted!", Color.FromRgb(168, 85, 247));
+                            AddPathsToUploadQueue(new List<string> { shotPath });
+                            return true;
+                        }
+                    }
+
+                    if (Clipboard.ContainsText())
+                    {
+                        string txt = Clipboard.GetText();
+                        if (!string.IsNullOrWhiteSpace(txt))
+                        {
+                            string notePath = Path.Combine(Path.GetTempPath(), "iMShare_Snippet_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".txt");
+                            File.WriteAllText(notePath, txt, Encoding.UTF8);
+                            lock (_tempFilesToDelete) { _tempFilesToDelete.Add(notePath); }
+                            SetUploadStatus("Text snippet queued!", Color.FromRgb(168, 85, 247));
+                            AddPathsToUploadQueue(new List<string> { notePath });
+                            return true;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.LogException("TryPasteFromClipboard", ex);
+                }
+            }
+            return false;
+        }
+
+        private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control && e.Key == Key.Enter && _currentMode == "download")
+            {
+                StartDownload();
+                e.Handled = true;
+                return;
+            }
+
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control && e.Key == Key.V)
+            {
+                if (Keyboard.FocusedElement is TextBoxBase || Keyboard.FocusedElement is PasswordBox) return;
+                if (TryPasteFromClipboard())
+                {
+                    e.Handled = true;
                 }
             }
         }
@@ -5515,6 +5923,7 @@ namespace iMShare
                         FilePath = p,
                         DisplayName = Path.GetFileName(p),
                         FileSizeText = SettingsService.FormatFileSize(sz),
+                        FileSizeBytes = sz,
                         IsDirectory = isDir,
                         IconSource = IconHelper.GetFileIcon(p, isDir)
                     });
@@ -5531,6 +5940,7 @@ namespace iMShare
                         FilePath = string.Join("||", valid.ToArray()),
                         DisplayName = name,
                         FileSizeText = SettingsService.FormatFileSize(totalSz),
+                        FileSizeBytes = totalSz,
                         IsDirectory = true
                     });
                 }
@@ -5771,7 +6181,11 @@ namespace iMShare
 
             if (_lblQueueHeader != null)
             {
-                _lblQueueHeader.Text = hasQueue ? ("Queued  •  " + _uploadQueue.Count) : "Queued";
+                long totalQueuedBytes = 0;
+                for (int qi = 0; qi < _uploadQueue.Count; qi++) totalQueuedBytes += _uploadQueue[qi].FileSizeBytes;
+                _lblQueueHeader.Text = hasQueue
+                    ? ("Queued  •  " + _uploadQueue.Count + "  •  " + SettingsService.FormatFileSize(totalQueuedBytes))
+                    : "Queued";
             }
             if (_queueHeaderBar != null)
             {
@@ -6032,6 +6446,7 @@ namespace iMShare
                     FilePath = string.Join("||", validPaths.ToArray()),
                     DisplayName = name,
                     FileSizeText = SettingsService.FormatFileSize(totalSz),
+                    FileSizeBytes = totalSz,
                     IsDirectory = true,
                     IconSource = IconHelper.GetFileIcon(validPaths[0], Directory.Exists(validPaths[0]))
                 };
@@ -6070,6 +6485,8 @@ namespace iMShare
             var current = _uploadQueue[0];
             _currentActiveUploadItem = current;
             _uploadQueue.RemoveAt(0);
+            if (_btnRetryUpload != null) _btnRetryUpload.Visibility = Visibility.Collapsed;
+            if (_btnCancelActiveUpload != null) _btnCancelActiveUpload.Visibility = Visibility.Visible;
             if (_activeUploadCard != null) _activeUploadCard.Visibility = Visibility.Visible;
             if (_btnClearUpload != null) _btnClearUpload.Visibility = Visibility.Visible;
             RefreshUploadQueueUI();
@@ -6264,7 +6681,9 @@ namespace iMShare
 
         private void StartUploadWithCompressionPipeline(List<string> rawPaths, string code, bool skipCompression)
         {
-            if (skipCompression || _settingsService == null || _settingsService.Settings == null || !_settingsService.Settings.compress_before_upload)
+            bool manualZip = _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.compress_before_upload;
+            bool smartAutoZip = !manualZip && _settingsService != null && _settingsService.Settings != null && _settingsService.Settings.auto_zip_large_batches && ShouldAutoZipBatch(rawPaths);
+            if (skipCompression || (!manualZip && !smartAutoZip))
             {
                 StartUploadWorker(rawPaths, code, true);
                 return;
@@ -6286,7 +6705,7 @@ namespace iMShare
             SetUploadProgress(0);
             if (_lblUploadSpeed != null) _lblUploadSpeed.Text = "";
             if (_lblUploadETA != null) _lblUploadETA.Text = "";
-            SetUploadStatus("Compressing... 0%", Color.FromRgb(168, 85, 247));
+            SetUploadStatus(smartAutoZip ? "Smart-zipping batch..." : "Compressing... 0%", Color.FromRgb(168, 85, 247));
             if (!_dotTimer.IsEnabled) _dotTimer.Start();
 
             ThreadPool.QueueUserWorkItem(delegate
@@ -6669,6 +7088,7 @@ namespace iMShare
             if (!stripModernFlags)
             {
                 sb.Append("--no-update-check ");
+                sb.Append("--disable-clipboard ");
                 if (isSender && disableCrocCompression)
                 {
                     sb.Append("--no-compress ");
@@ -7234,16 +7654,21 @@ namespace iMShare
                             _compressRequestedMidUpload = false;
                             string succName = _currentActiveUploadItem != null ? _currentActiveUploadItem.DisplayName : "File";
                             string succSize = (_currentActiveUploadItem != null && !string.IsNullOrEmpty(_currentActiveUploadItem.FileSizeText)) ? _currentActiveUploadItem.FileSizeText : "";
+                            var origUploadCopy = new List<string>(_originalActiveUploadPaths);
                             _currentActiveUploadItem = null;
                             _activeUploadPaths.Clear();
                             _originalActiveUploadPaths.Clear();
                             _dotTimer.Stop();
                             UpdateTaskbarProgress(false, 0);
+                            if (_btnCancelActiveUpload != null) _btnCancelActiveUpload.Visibility = Visibility.Collapsed;
 
                             if (transferSuccess)
                             {
+                                _lastFailedUploadPaths.Clear();
+                                if (_btnRetryUpload != null) _btnRetryUpload.Visibility = Visibility.Collapsed;
                                 SetUploadProgress(100);
                                 SetUploadStatus("Complete!", Color.FromRgb(74, 222, 128));
+                                PlaySoftNotificationCue();
                                 TriggerSuccessAnimation(
                                     _uploadSuccessCard,
                                     _uploadSuccessScale,
@@ -7280,6 +7705,9 @@ namespace iMShare
                             }
                             else
                             {
+                                _lastFailedUploadPaths.Clear();
+                                _lastFailedUploadPaths.AddRange(origUploadCopy);
+                                if (_btnRetryUpload != null && _lastFailedUploadPaths.Count > 0) _btnRetryUpload.Visibility = Visibility.Visible;
                                 SetUploadStatus("Failed after retries.", Color.FromRgb(255, 107, 107));
                                 if (_uploadQueue.Count == 0 && _activeUploadCard != null) _activeUploadCard.Visibility = Visibility.Collapsed;
                             }
@@ -7558,6 +7986,8 @@ namespace iMShare
                 _lblUploadSpeed.Text = "";
                 _lblUploadETA.Text = "";
                 _isUploadWorking = false;
+                if (_btnRetryUpload != null) _btnRetryUpload.Visibility = Visibility.Collapsed;
+                if (_btnCancelActiveUpload != null) _btnCancelActiveUpload.Visibility = Visibility.Collapsed;
                 if (_activeUploadCard != null && _uploadQueue.Count == 0) _activeUploadCard.Visibility = Visibility.Collapsed;
                 RefreshUploadQueueUI();
 
@@ -7767,6 +8197,8 @@ namespace iMShare
                 _settingsService.Settings.download_code = code;
                 _settingsService.SaveSettings();
 
+                if (_btnRetryDownload != null) _btnRetryDownload.Visibility = Visibility.Collapsed;
+                if (_btnQuickSaveFriend != null) _btnQuickSaveFriend.Visibility = Visibility.Collapsed;
                 if (_pbDownloadTrack != null) _pbDownloadTrack.Visibility = Visibility.Visible;
                 if (_spDownloadLiveInfo != null) _spDownloadLiveInfo.Visibility = Visibility.Visible;
                 if (_btnStartDownload != null)
@@ -8277,14 +8709,26 @@ namespace iMShare
                             if (transferSuccess)
                             {
                                 _lastDownloadedTargetPath = openTarget;
+                                _lastFailedDownloadCode = null;
+                                if (_btnRetryDownload != null) _btnRetryDownload.Visibility = Visibility.Collapsed;
                                 if (_downloadSuccessCard != null) _downloadSuccessCard.Cursor = !string.IsNullOrEmpty(openTarget) ? Cursors.Hand : Cursors.Arrow;
                                 SetDownloadProgress(100);
                                 if (_pbDownloadTrack != null) _pbDownloadTrack.Visibility = Visibility.Collapsed;
                                 SetDownloadStatus("Complete!", Color.FromRgb(74, 222, 128));
+                                PlaySoftNotificationCue();
                                 string dlBanner = !string.IsNullOrEmpty(openTarget)
                                     ? ("Received " + (downloadedName ?? "File") + " • " + dlElapsedLabel + " • Open")
                                     : ("Received " + (downloadedName ?? "File") + " • " + dlElapsedLabel);
-                                TriggerSuccessAnimation(_downloadSuccessCard, _downloadSuccessScale, dlBanner, _lblDownloadSuccessText);
+                                bool offerSaveFriend = !IsSavedFriendCode(code);
+                                if (_btnQuickSaveFriend != null)
+                                {
+                                    _btnQuickSaveFriend.Tag = code;
+                                    _btnQuickSaveFriend.Visibility = offerSaveFriend ? Visibility.Visible : Visibility.Collapsed;
+                                }
+                                TriggerSuccessAnimation(_downloadSuccessCard, _downloadSuccessScale, dlBanner, _lblDownloadSuccessText, delegate
+                                {
+                                    if (_btnQuickSaveFriend != null) _btnQuickSaveFriend.Visibility = Visibility.Collapsed;
+                                });
                                 if (_settingsService.Settings.show_toast_notifications)
                                 {
                                     string dlToastSize = (!string.IsNullOrEmpty(downloadedSize) && downloadedSize != "N/A") ? (downloadedSize + " • ") : "";
@@ -8298,7 +8742,8 @@ namespace iMShare
                                     filename = downloadedName ?? "Downloaded File",
                                     filesize = downloadedSize ?? "N/A",
                                     full_file_path = downloadedPath,
-                                    completion_time = SettingsService.GetCurrentUnixTimestamp()
+                                    completion_time = SettingsService.GetCurrentUnixTimestamp(),
+                                    sender_code = code
                                 };
                                 _settingsService.Settings.download_history.Insert(0, item);
                                 _settingsService.SaveSettings();
@@ -8310,6 +8755,8 @@ namespace iMShare
                             }
                             else
                             {
+                                _lastFailedDownloadCode = code;
+                                if (_btnRetryDownload != null && !string.IsNullOrEmpty(code)) _btnRetryDownload.Visibility = Visibility.Visible;
                                 SetDownloadStatus("Failed after retries.", Color.FromRgb(255, 107, 107));
                             }
                         }
@@ -8793,6 +9240,26 @@ namespace iMShare
                     MenuItem miOpenFolder = new MenuItem { Header = "Open Containing Folder" };
                     miOpenFolder.Click += (s, ev) => OpenInExplorer(capturedItem.full_file_path, defaultDownloadDir);
                     histCm.Items.Add(miOpenFolder);
+
+                    MenuItem miReupload = new MenuItem { Header = "Forward / Send Again" };
+                    miReupload.Click += (s, ev) =>
+                    {
+                        SwitchMode("upload");
+                        AddPathsToUploadQueue(new List<string> { capturedItem.full_file_path });
+                    };
+                    histCm.Items.Add(miReupload);
+                }
+                if (!string.IsNullOrEmpty(capturedItem.full_file_path))
+                {
+                    MenuItem miCopyPath = new MenuItem { Header = "Copy Path" };
+                    miCopyPath.Click += (s, ev) => { try { Clipboard.SetText(capturedItem.full_file_path); } catch { } };
+                    histCm.Items.Add(miCopyPath);
+                }
+                if (!string.IsNullOrEmpty(capturedItem.sender_code) && !IsSavedFriendCode(capturedItem.sender_code))
+                {
+                    MenuItem miSaveFriend = new MenuItem { Header = "Save Sender as Friend" };
+                    miSaveFriend.Click += (s, ev) => OpenFriendModal(new FriendItem { download_code = capturedItem.sender_code });
+                    histCm.Items.Add(miSaveFriend);
                 }
                 MenuItem miRemoveHist = new MenuItem { Header = "Remove from History" };
                 miRemoveHist.Click += (s, ev) =>
@@ -8899,8 +9366,20 @@ namespace iMShare
                 {
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
+                        bool newlyLiveFriend = false;
+                        if (_hasDoneInitialFriendPoll)
+                        {
+                            foreach (string ac in activeCodes)
+                            {
+                                if (!_previousOnlineFriendCodes.Contains(ac)) { newlyLiveFriend = true; break; }
+                            }
+                        }
+                        _hasDoneInitialFriendPoll = true;
+                        _previousOnlineFriendCodes.Clear();
+                        foreach (string ac in activeCodes) _previousOnlineFriendCodes.Add(ac);
                         _onlineFriendCodes.Clear();
                         foreach (string c in activeCodes) _onlineFriendCodes.Add(c);
+                        if (newlyLiveFriend) PlaySoftNotificationCue();
 
                         foreach (var kv in _friendStatusDots)
                         {
@@ -9387,7 +9866,7 @@ namespace iMShare
             }
         }
 
-        private void ClearDownload()
+        private void ClearDownload(bool clearCodeBox = true)
         {
             try
             {
@@ -9404,7 +9883,9 @@ namespace iMShare
                     }
                 }
 
-                if (_txtDownloadCode != null) _txtDownloadCode.Clear();
+                if (clearCodeBox && _txtDownloadCode != null) _txtDownloadCode.Clear();
+                if (_btnRetryDownload != null) _btnRetryDownload.Visibility = Visibility.Collapsed;
+                if (_btnQuickSaveFriend != null) _btnQuickSaveFriend.Visibility = Visibility.Collapsed;
                 SetDownloadProgress(0);
                 UpdateTaskbarProgress(false, 0);
                 if (_pbDownloadTrack != null) _pbDownloadTrack.Visibility = Visibility.Collapsed;
@@ -9881,6 +10362,8 @@ namespace iMShare
         private Button _btnUpdateApp;
         private CheckBox _chkAutoTelemetry;
         private CheckBox _chkToastNotifications;
+        private CheckBox _chkNotifySound;
+        private CheckBox _chkAutoZipBatches;
         private CheckBox _chkRenameConflict;
         private TextBlock _lblRelayHealth;
         private Button _btnReprobeRelays;
@@ -10039,7 +10522,7 @@ namespace iMShare
             Background = Brushes.Transparent;
             Width = 468;
             SizeToContent = SizeToContent.Height;
-            MaxHeight = 675;
+            MaxHeight = Math.Min(760, Math.Max(480, SystemParameters.WorkArea.Height - 36));
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             FontFamily = UIStyles.GetModernFontFamily();
             UIStyles.ApplyModernControlResources(this, primaryColor);
@@ -10148,6 +10631,16 @@ namespace iMShare
                 spCode.Children.Add(_txtSecretCode);
                 spCode.Children.Add(_lblCodeError);
                 spTransfers.Children.Add(spCode);
+                spTransfers.Children.Add(CreateDivider());
+
+                _chkAutoZipBatches = new CheckBox
+                {
+                    IsChecked = _settingsService.Settings.auto_zip_large_batches
+                };
+                spTransfers.Children.Add(CreateToggleRow(
+                    "Auto-zip Multi-File Batches",
+                    "Compress batches over 5 files before sending",
+                    _chkAutoZipBatches));
             }
             else
             {
@@ -10491,6 +10984,17 @@ namespace iMShare
 
             spSystem.Children.Add(CreateDivider());
 
+            _chkNotifySound = new CheckBox
+            {
+                IsChecked = _settingsService.Settings.play_notification_sound
+            };
+            spSystem.Children.Add(CreateToggleRow(
+                "Notification Sounds",
+                "Play soft cue when peer goes live or finishes",
+                _chkNotifySound));
+
+            spSystem.Children.Add(CreateDivider());
+
             _chkAutoTelemetry = new CheckBox
             {
                 IsChecked = _settingsService.Settings.auto_upload_diagnostics
@@ -10531,7 +11035,7 @@ namespace iMShare
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                MaxHeight = 505,
+                MaxHeight = Math.Max(340, SystemParameters.WorkArea.Height - 175),
                 Margin = new Thickness(0, 0, 0, 14),
                 Style = UIStyles.CreateModernScrollViewerStyle(primaryColor),
                 Content = _spTransfersView
@@ -10589,6 +11093,16 @@ namespace iMShare
                 if (_chkToastNotifications != null)
                 {
                     _settingsService.Settings.show_toast_notifications = _chkToastNotifications.IsChecked == true;
+                }
+
+                if (_chkNotifySound != null)
+                {
+                    _settingsService.Settings.play_notification_sound = _chkNotifySound.IsChecked == true;
+                }
+
+                if (isUpload && _chkAutoZipBatches != null)
+                {
+                    _settingsService.Settings.auto_zip_large_batches = _chkAutoZipBatches.IsChecked == true;
                 }
 
                 if (_chkAutoTelemetry != null)

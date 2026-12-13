@@ -151,7 +151,16 @@ dev/
 ## Dialogs & Modals
 
 - **`SecretCodeDialog`**: Compact Win11 dark modal with `Plus Jakarta Sans` typography for initial transfer code configuration.
-- **`SettingsDialog`**: Minimalist grouped Win11 settings modal (`Secret Code` / `Custom Download Folder` + conflict policy `--overwrite` vs `--rename` via capsule toggle switches, `Custom Relay & Health` collapsed by default, `Core Engine Update`, `iMShare App Update`, `Toast Notifications` toggle `show_toast_notifications`, `Auto-upload Diagnostics` toggle, `Process Logs` viewer, and slim 5px rounded pill scrollbar).
+- `TransferSignalService` & `SessionTelemetry` — Peer signaling (`ntfy.sh`) + D1 telemetry
+- `Program.Main` Single-Instance IPC — Per-user `Mutex` + `NamedPipeServerStream` forwarding (`HandleForwardedCliLaunch`)
+
+---
+
+## Key Components & QoL v2 Helpers
+- `MainWindow.TryPasteFromClipboard` — Handles FileDrop, Clipboard screenshot PNG (`_tempFilesToDelete`), snippet `.txt`, and Download quick code paste
+- `MainWindow.ShouldAutoZipBatch` — Fast recursive scan (`> 5` files threshold) for `auto_zip_large_batches`
+- Inline transfer controls — `_btnCancelActiveUpload`, `_btnCancelDownload`, `_btnRetryUpload`, `_btnRetryDownload`, `_btnQuickSaveFriend`
+- **`SettingsDialog`**: Minimalist grouped Win11 settings modal (`Secret Code` + `Auto-zip Multi-File Batches` in upload mode / `Custom Download Folder` + `--overwrite` vs `--rename` in download mode, `Custom Relay & Health` collapsed by default, `Core Engine Update`, `iMShare App Update`, `Toast Notifications`, `Notification Sounds`, `Auto-upload Diagnostics`, `Process Logs` viewer, dynamic work-area sizing, and slim rounded pill scrollbar).
 - **`TransferToastWindow`**: Non-focus-stealing bottom-right desktop toast notification popup (slide/fade animation, Explorer reveal / app activate on click, hover-pause auto-dismiss, respects `show_toast_notifications`).
 - **`DebugLogDialog`**: Live croc stdout/stderr viewer, real-time scroll, Copy Logs, Clear Logs, Close buttons.
 - **`FriendDialog`**: Add / Edit contact modal with avatar preview picker and pill action buttons.
