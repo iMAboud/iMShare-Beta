@@ -97,8 +97,8 @@ dev/
 
 ### `AppUpdaterService`
 - Checks `https://api.github.com/repos/iMAboud/iMShare-Beta/releases/latest` (with `/releases?per_page=1` fallback)
-- Reads `AssemblyInformationalVersionAttribute` (injected via optional `BuildInfo.cs` in CI) or defaults to `beta-0`
-- Downloads new `iMShare.exe`, validates `MZ` PE header, atomically swaps current exe via NTFS rename, relaunches, and exits cleanly
+- Reads `AssemblyInformationalVersionAttribute` (injected via optional `BuildInfo.cs` in CI) or defaults to `beta-0`; falls back to `/releases/latest` redirect if `api.github.com` returns HTTP 403
+- Downloads new `iMShare.exe`, validates `MZ` PE header, atomically swaps current exe via NTFS rename, preserves original CLI/WorkingDir across relaunch, and exits cleanly
 
 ### `CrocProcessManager`
 - `KillAllCrocProcesses()` — kills all active `croc.exe` instances cleanly
@@ -139,7 +139,7 @@ dev/
 ## UI System (Programmatic WPF)
 
 ### `MainWindow`
-- Dimensions: `720x620` (Min: `640x540`), Borderless Windows 11 Fluent surface (`#111318`, `Segoe UI Variable Text`), `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload
+- Dimensions: `760x650` (Min: `660x560`), Borderless Windows 11 Fluent surface (`#111318`, `Segoe UI Variable Text`, `TextFormattingMode.Ideal`), `TaskbarItemInfo` progress & root `AllowDrop` auto-switch to Upload
 - **Title Bar & Window Controls**:
   - Status Badge Pill: status dot (`_statusDot`), status text (`_lblTitleStatus`), live relay/RTT tooltip, and animated signal bars (`_lblStatusSignal`)
   - Mode switch button (`⇄ Upload` / `⇄ Download`), Settings button, Fluent Minimize / Maximize / Red Close caption buttons
@@ -153,7 +153,7 @@ dev/
   - Top Action Bar: Toggleable `Compress: ON/OFF` zip pipeline (before or mid-upload with progress, auto-upload & peer retry prompt), quick `Copy Code` pill, `CreateClearIcon()` clear button, and `Ctrl+V` file/folder paste
   - Active Transfer Card: 28x28 rounded live thumbnail / shell icon preview, file name, size, animated progress track, and animated `_uploadSuccessCard`
   - Queue Header Bar: "Transfer Queue" header (`_lblQueueHeader`) with "⚡ Merge All" button (`_btnMergeUpload`) triggering `MergeAllQueueIntoOneTransfer()`
-  - Queue Drop Zone: Dotted border container (`_queueDropContainer`) with drag-over scale & glow, queue reorder (`▲` / `▼`) / remove (`✕`), empty state guide (`Drop files or folders here` / `Ctrl+V`), and centered "Upload" button
+  - Queue Drop Zone: Gradient cyan-violet dashed container (`_queueDropContainer`) with centered clickable `CreateUploadCloudHeroIcon` empty state (opens multi-file browser on click, folder picker on right-click, `Ctrl+V`, or drag-and-drop; no bottom Upload button) and queue reorder (`▲` / `▼`) / remove (`✕`)
   - Bottom Secret Code Card: Display and 1-click copy for your transfer code
 
 ---

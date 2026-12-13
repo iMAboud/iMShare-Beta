@@ -238,6 +238,8 @@ namespace iMShare
             string startMode = "download";
             string downloadTargetDir = null;
             var filesToUpload = new List<string>();
+            string initialCwd = "";
+            try { initialCwd = Directory.GetCurrentDirectory(); } catch { }
 
             if (args != null && args.Length > 0)
             {
@@ -253,26 +255,56 @@ namespace iMShare
                         startMode = "download";
                         if (i + 1 < args.Length && !args[i + 1].StartsWith("-"))
                         {
-                            downloadTargetDir = args[i + 1];
+                            downloadTargetDir = CleanPathArg(args[i + 1]);
                             i++;
                         }
                     }
-                    else if (File.Exists(arg) || Directory.Exists(arg))
+                    else if (arg.StartsWith("--download=", StringComparison.OrdinalIgnoreCase))
                     {
-                        filesToUpload.Add(arg);
-                        startMode = "upload";
+                        startMode = "download";
+                        downloadTargetDir = CleanPathArg(arg.Substring(11));
+                    }
+                    else
+                    {
+                        string cleaned = CleanPathArg(arg);
+                        if (!string.IsNullOrEmpty(cleaned) && (File.Exists(cleaned) || Directory.Exists(cleaned)))
+                        {
+                            filesToUpload.Add(cleaned);
+                            startMode = "upload";
+                        }
                     }
                 }
             }
 
-            if (string.IsNullOrEmpty(downloadTargetDir))
+            if (string.IsNullOrEmpty(downloadTargetDir) && !string.IsNullOrEmpty(initialCwd) && Directory.Exists(initialCwd))
             {
-                string cwd = Directory.GetCurrentDirectory();
-                if (!string.IsNullOrEmpty(cwd) && Directory.Exists(cwd) &&
-                    !string.Equals(cwd, AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                string baseTrimmed = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+                string sysDir = "";
+                try { sysDir = Environment.SystemDirectory.TrimEnd('\\', '/'); } catch { }
+                string cwdTrimmed = initialCwd.TrimEnd('\\', '/');
+                if (!string.Equals(cwdTrimmed, baseTrimmed, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(cwdTrimmed, sysDir, StringComparison.OrdinalIgnoreCase))
                 {
-                    downloadTargetDir = cwd;
+                    downloadTargetDir = CleanPathArg(initialCwd);
                 }
+            }
+
+            if (!string.IsNullOrEmpty(downloadTargetDir))
+            {
+                AppUpdaterService.RelaunchWorkingDirectory = downloadTargetDir;
+                string escapedDir = downloadTargetDir.EndsWith("\\") ? (downloadTargetDir + "\\") : downloadTargetDir;
+                AppUpdaterService.RelaunchArguments = startMode == "download" ? ("--download \"" + escapedDir + "\"") : "";
+            }
+            if (startMode == "upload" && filesToUpload.Count > 0)
+            {
+                var quoted = new List<string>();
+                foreach (var fp in filesToUpload)
+                {
+                    string ep = fp.EndsWith("\\") ? (fp + "\\") : fp;
+                    quoted.Add("\"" + ep + "\"");
+                }
+                AppUpdaterService.RelaunchArguments = "--upload " + string.Join(" ", quoted.ToArray());
+                AppUpdaterService.RelaunchWorkingDirectory = !string.IsNullOrEmpty(initialCwd) ? initialCwd : AppDomain.CurrentDomain.BaseDirectory;
             }
 
             var app = new Application();
@@ -302,6 +334,18 @@ namespace iMShare
 
             AppLogger.Log("Starting MainWindow (Mode: " + startMode + ", Initial Files: " + filesToUpload.Count + ", DownloadDir: " + (downloadTargetDir ?? "default") + ")...");
             app.Run(new MainWindow(startMode, filesToUpload, downloadTargetDir));
+        }
+
+        private static string CleanPathArg(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string s = raw.Trim().Trim('"').Trim();
+            if (string.IsNullOrEmpty(s)) return null;
+            if (s.Length == 2 && s[1] == ':') s += "\\";
+            else if (s.Length > 3) s = s.TrimEnd('\\', '/');
+            try { s = Path.GetFullPath(s); } catch { }
+            if (s.Length > 3) s = s.TrimEnd('\\', '/');
+            return s;
         }
     }
 
@@ -1186,7 +1230,11 @@ namespace iMShare
         public const string RepoName = "iMShare-Beta";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/iMAboud/iMShare-Beta/releases/latest";
         private const string AllReleasesApiUrl = "https://api.github.com/repos/iMAboud/iMShare-Beta/releases?per_page=1";
+        private const string WebLatestReleaseUrl = "https://github.com/iMAboud/iMShare-Beta/releases/latest";
         private static volatile bool _isUpdatingApp = false;
+
+        public static string RelaunchArguments = "";
+        public static string RelaunchWorkingDirectory = "";
 
         public static bool IsUpdating { get { return _isUpdatingApp; } }
 
@@ -1296,6 +1344,51 @@ namespace iMShare
             }
         }
 
+        private static bool TryCheckLatestViaWebRedirect(AppUpdateInfo info)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(WebLatestReleaseUrl);
+                req.UserAgent = "iMShare-Beta";
+                req.AllowAutoRedirect = false;
+                req.Timeout = 10000;
+                string tagUrl = null;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    tagUrl = resp.Headers["Location"];
+                }
+
+                if (string.IsNullOrEmpty(tagUrl))
+                {
+                    var reqFollow = (HttpWebRequest)WebRequest.Create(WebLatestReleaseUrl);
+                    reqFollow.UserAgent = "iMShare-Beta";
+                    reqFollow.AllowAutoRedirect = true;
+                    reqFollow.Timeout = 10000;
+                    using (var respFollow = (HttpWebResponse)reqFollow.GetResponse())
+                    {
+                        tagUrl = respFollow.ResponseUri != null ? respFollow.ResponseUri.AbsoluteUri : "";
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(tagUrl))
+                {
+                    var m = Regex.Match(tagUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
+                    if (m.Success)
+                    {
+                        string tag = m.Groups[1].Value.Trim();
+                        info.Tag = tag;
+                        info.ReleaseUrl = "https://github.com/" + RepoOwner + "/" + RepoName + "/releases/tag/" + tag;
+                        info.DownloadUrl = "https://github.com/" + RepoOwner + "/" + RepoName + "/releases/download/" + tag + "/iMShare.exe";
+                        info.IsUpdateAvailable = IsRemoteNewer(CurrentVersion, tag);
+                        info.ErrorMessage = "";
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static AppUpdateInfo CheckForUpdateSync()
         {
             var info = new AppUpdateInfo();
@@ -1311,12 +1404,13 @@ namespace iMShare
                     var httpResp = wex.Response as HttpWebResponse;
                     if (httpResp != null && httpResp.StatusCode == HttpStatusCode.NotFound)
                     {
-                        json = FetchReleaseJson(AllReleasesApiUrl);
+                        try { json = FetchReleaseJson(AllReleasesApiUrl); } catch { }
                     }
-                    else
+                    if (string.IsNullOrWhiteSpace(json) && TryCheckLatestViaWebRedirect(info))
                     {
-                        throw;
+                        return info;
                     }
+                    if (string.IsNullOrWhiteSpace(json)) throw;
                 }
 
                 if (string.IsNullOrWhiteSpace(json))
@@ -1464,11 +1558,15 @@ namespace iMShare
 
                     try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
 
-                    AppLogger.Log("AppUpdaterService: Updated to " + info.Tag + ", relaunching " + targetExe);
+                    AppLogger.Log("AppUpdaterService: Updated to " + info.Tag + ", relaunching " + targetExe + (string.IsNullOrEmpty(RelaunchArguments) ? "" : (" (" + RelaunchArguments + ")")));
+                    string relaunchDir = (!string.IsNullOrEmpty(RelaunchWorkingDirectory) && Directory.Exists(RelaunchWorkingDirectory))
+                        ? RelaunchWorkingDirectory
+                        : targetDir;
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = targetExe,
-                        WorkingDirectory = targetDir,
+                        Arguments = RelaunchArguments ?? "",
+                        WorkingDirectory = relaunchDir,
                         UseShellExecute = true
                     });
                     Environment.Exit(0);
@@ -2792,15 +2890,109 @@ namespace iMShare
             return style;
         }
 
-        public static FrameworkElement CreateDownloadIcon(Brush strokeBrush, double size = 14)
+        public static FrameworkElement CreateDownloadIcon(Brush strokeBrush, double size = 16)
         {
             var path = new System.Windows.Shapes.Path
             {
-                Data = Geometry.Parse("M 7,2 L 7,10 M 3.5,6.5 L 7,10 L 10.5,6.5 M 2,13 L 12,13"),
+                Data = Geometry.Parse("M 12,4 L 12,15 M 7.5,10.5 L 12,15 L 16.5,10.5 M 5,19 L 19,19"),
+                Stroke = strokeBrush,
+                StrokeThickness = 2.1,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Width = size,
+                Height = size,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Stretch = Stretch.Uniform
+            };
+            return path;
+        }
+
+        public static FrameworkElement CreateUploadIcon(Brush strokeBrush, double size = 16)
+        {
+            var path = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 12,16 L 12,5 M 7.5,9.5 L 12,5 L 16.5,9.5 M 5,19 L 19,19"),
+                Stroke = strokeBrush,
+                StrokeThickness = 2.1,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Width = size,
+                Height = size,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Stretch = Stretch.Uniform
+            };
+            return path;
+        }
+
+        public static FrameworkElement CreateCopyIcon(Brush strokeBrush, double size = 15)
+        {
+            var path = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 9,9 H 19 V 20 H 9 Z M 5,15 H 4 C 3.4,15 3,14.6 3,14 V 4 C 3,3.4 3.4,3 4,3 H 14 C 14.6,3 15,3.4 15,4 V 5"),
+                Stroke = strokeBrush,
+                StrokeThickness = 1.9,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Width = size,
+                Height = size,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Stretch = Stretch.Uniform
+            };
+            return path;
+        }
+
+        public static FrameworkElement CreateClockIcon(Brush strokeBrush, double size = 16)
+        {
+            var path = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 12,2 A 10,10 0 1 1 11.99,2 Z M 12,6.5 L 12,12 L 16,14.2"),
+                Stroke = strokeBrush,
+                StrokeThickness = 1.9,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Width = size,
+                Height = size,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Stretch = Stretch.Uniform
+            };
+            return path;
+        }
+
+        public static FrameworkElement CreateQueueListIcon(Brush strokeBrush, double size = 16)
+        {
+            var path = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 8,6 H 21 M 8,12 H 21 M 8,18 H 21 M 3.5,6 H 4.2 M 3.5,12 H 4.2 M 3.5,18 H 4.2"),
                 Stroke = strokeBrush,
                 StrokeThickness = 2.0,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
+                Width = size,
+                Height = size,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Stretch = Stretch.Uniform
+            };
+            return path;
+        }
+
+        public static FrameworkElement CreateFolderIcon(Brush strokeBrush, double size = 15)
+        {
+            var path = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 3,6 C 3,4.9 3.9,4 5,4 H 9.5 L 11.5,6.5 H 19 C 20.1,6.5 21,7.4 21,8.5 V 18 C 21,19.1 20.1,20 19,20 H 5 C 3.9,20 3,19.1 3,18 Z"),
+                Stroke = strokeBrush,
+                StrokeThickness = 1.9,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
                 StrokeLineJoin = PenLineJoin.Round,
                 Width = size,
                 Height = size,
@@ -2811,102 +3003,153 @@ namespace iMShare
             return path;
         }
 
-        public static FrameworkElement CreateUploadIcon(Brush strokeBrush, double size = 14)
+        public static FrameworkElement CreateUploadCloudHeroIcon(double size = 84)
         {
-            var path = new System.Windows.Shapes.Path
+            var vb = new Viewbox
             {
-                Data = Geometry.Parse("M 7,12 L 7,4 M 3.5,7.5 L 7,4 L 10.5,7.5 M 2,13 L 12,13"),
+                Width = size,
+                Height = size,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var canvas = new Canvas { Width = 96, Height = 84 };
+
+            // Back tilted frosted document silhouettes
+            var docLeft = new Border
+            {
+                Width = 28,
+                Height = 36,
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(Color.FromArgb(40, 200, 220, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(95, 200, 220, 255)),
+                BorderThickness = new Thickness(1.4),
+                RenderTransform = new RotateTransform(-14, 14, 18)
+            };
+            Canvas.SetLeft(docLeft, 24);
+            Canvas.SetTop(docLeft, 6);
+            canvas.Children.Add(docLeft);
+
+            var docRight = new Border
+            {
+                Width = 30,
+                Height = 38,
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(Color.FromArgb(50, 200, 220, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(120, 215, 230, 255)),
+                BorderThickness = new Thickness(1.4),
+                RenderTransform = new RotateTransform(14, 15, 19)
+            };
+            var docLines = new StackPanel { Margin = new Thickness(6, 9, 6, 0) };
+            docLines.Children.Add(new Border { Height = 2, CornerRadius = new CornerRadius(1), Background = new SolidColorBrush(Color.FromArgb(110, 220, 235, 255)), Margin = new Thickness(0, 0, 0, 4) });
+            docLines.Children.Add(new Border { Height = 2, CornerRadius = new CornerRadius(1), Background = new SolidColorBrush(Color.FromArgb(90, 220, 235, 255)), Margin = new Thickness(0, 0, 4, 4) });
+            docLines.Children.Add(new Border { Height = 2, CornerRadius = new CornerRadius(1), Background = new SolidColorBrush(Color.FromArgb(75, 220, 235, 255)), Margin = new Thickness(0, 0, 8, 0) });
+            docRight.Child = docLines;
+            Canvas.SetLeft(docRight, 42);
+            Canvas.SetTop(docRight, 4);
+            canvas.Children.Add(docRight);
+
+            // Gradient Cloud + Arrow outline
+            var neonGrad = new LinearGradientBrush(
+                new GradientStopCollection
+                {
+                    new GradientStop(Color.FromRgb(0, 229, 255), 0.0),
+                    new GradientStop(Color.FromRgb(168, 85, 247), 1.0)
+                },
+                new Point(0, 0.2), new Point(1, 0.8));
+
+            var cloudPath = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 26,64 H 70 C 78.5,64 85,57.5 85,49.5 C 85,42.2 79.6,36.2 72.5,35.2 C 69.8,24.8 60.2,17.5 48.8,17.5 C 36.2,17.5 25.8,26.8 24.4,39.0 C 17.5,40.4 12.5,46.4 12.5,53.5 C 12.5,59.5 18.2,64 26,64 Z"),
+                Fill = new SolidColorBrush(Color.FromArgb(195, 19, 24, 38)),
+                Stroke = neonGrad,
+                StrokeThickness = 3.2,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Effect = new DropShadowEffect { Color = Color.FromRgb(0, 210, 245), BlurRadius = 18, ShadowDepth = 0, Opacity = 0.55 }
+            };
+            canvas.Children.Add(cloudPath);
+
+            var arrowPath = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 48,73 L 48,43 M 38,53 L 48,43 L 58,53"),
+                Stroke = neonGrad,
+                StrokeThickness = 3.6,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Effect = new DropShadowEffect { Color = Color.FromRgb(138, 92, 246), BlurRadius = 14, ShadowDepth = 0, Opacity = 0.7 }
+            };
+            canvas.Children.Add(arrowPath);
+
+            vb.Child = canvas;
+            return vb;
+        }
+
+        public static FrameworkElement CreateCloseIcon(Brush strokeBrush, double size = 12)
+        {
+            var vb = new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 6,6 L 18,18 M 18,6 L 6,18"),
+                Stroke = strokeBrush,
+                StrokeThickness = 1.9,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            });
+            vb.Child = canvas;
+            return vb;
+        }
+
+        public static FrameworkElement CreateMaxIcon(Brush strokeBrush, double size = 12)
+        {
+            var vb = new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 6.5,5 H 17.5 C 18.3,5 19,5.7 19,6.5 V 17.5 C 19,18.3 18.3,19 17.5,19 H 6.5 C 5.7,19 5,18.3 5,17.5 V 6.5 C 5,5.7 5.7,5 6.5,5 Z"),
+                Stroke = strokeBrush,
+                StrokeThickness = 1.8,
+                StrokeLineJoin = PenLineJoin.Round
+            });
+            vb.Child = canvas;
+            return vb;
+        }
+
+        public static FrameworkElement CreateRestoreIcon(Brush strokeBrush, double size = 12)
+        {
+            var vb = new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 6,8.5 H 14.5 C 15.3,8.5 16,9.2 16,10 V 18.5 C 16,19.3 15.3,20 14.5,20 H 6 C 5.2,20 4.5,19.3 4.5,18.5 V 10 C 4.5,9.2 5.2,8.5 6,8.5 Z M 8.5,8.5 V 6.5 C 8.5,5.7 9.2,5 10,5 H 18.5 C 19.3,5 20,5.7 20,6.5 V 15 C 20,15.8 19.3,16.5 18.5,16.5 H 16"),
+                Stroke = strokeBrush,
+                StrokeThickness = 1.7,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round
+            });
+            vb.Child = canvas;
+            return vb;
+        }
+
+        public static FrameworkElement CreateMinIcon(Brush strokeBrush, double size = 12)
+        {
+            var vb = new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M 5,12 H 19"),
                 Stroke = strokeBrush,
                 StrokeThickness = 2.0,
                 StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round,
-                StrokeLineJoin = PenLineJoin.Round,
-                Width = size,
-                Height = size,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Stretch = Stretch.Uniform
-            };
-            return path;
-        }
-
-        public static FrameworkElement CreateCopyIcon(Brush strokeBrush, double size = 14)
-        {
-            var path = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M 4,4 L 4,12 L 10,12 L 10,4 Z M 7,4 L 7,2 L 13,2 L 13,9 L 10,9"),
-                Stroke = strokeBrush,
-                StrokeThickness = 1.6,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round,
-                StrokeLineJoin = PenLineJoin.Round,
-                Width = size,
-                Height = size,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Stretch = Stretch.Uniform
-            };
-            return path;
-        }
-
-        public static FrameworkElement CreateCloseIcon(Brush fillBrush, double size = 11)
-        {
-            var path = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M15.891 0h6.023l-6.085 10.563c-1.853-3.305-1.822-7.32 0.062-10.563zm6.055 23.999L8.078 0.001H2.055l6.919 12.015L2.055 24h6.023L12 17.236 15.892 24z"),
-                Fill = fillBrush,
-                Width = size,
-                Height = size,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Stretch = Stretch.Uniform
-            };
-            return path;
-        }
-
-        public static FrameworkElement CreateMaxIcon(Brush fillBrush, double size = 12)
-        {
-            var path = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M4.01 0A4.01 4.01 0 0 0 0 4.01v15.98c0 2.21 1.8 4 4.01 4.01h15.98C22.2 24 24 22.2 24 19.99V4A4.01 4.01 0 0 0 19.99 0H4zm1.62 4.36h12.74c.7 0 1.26.57 1.26 1.27v12.74c0 .7-.56 1.27-1.26 1.27H5.63c-.7 0-1.26-.57-1.26-1.27V5.63a1.27 1.27 0 0 1 1.26-1.27zm3.83 4.35a.73.73 0 0 0-.73.73v5.09c0 .4.32.72.72.72h5.1a.73.73 0 0 0 .73-.72V9.44a.73.73 0 0 0-.73-.73h-5.1Z"),
-                Fill = fillBrush,
-                Width = size,
-                Height = size,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Stretch = Stretch.Uniform
-            };
-            return path;
-        }
-
-        public static FrameworkElement CreateRestoreIcon(Brush fillBrush, double size = 12)
-        {
-            var path = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M 4,8 H 8 V 4 H 20 V 16 H 16 V 20 H 4 Z M 6,10 V 18 H 14 V 10 Z M 10,6 V 8 H 16 V 14 H 18 V 6 Z"),
-                Fill = fillBrush,
-                Width = size,
-                Height = size,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Stretch = Stretch.Uniform
-            };
-            return path;
-        }
-
-        public static FrameworkElement CreateMinIcon(Brush fillBrush, double size = 12)
-        {
-            var path = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M12 15.6315L20.9679 10.8838L20.0321 9.11619L12 13.3685L3.9679 9.11619L3.03212 10.8838L12 15.6315Z"),
-                Fill = fillBrush,
-                Width = size,
-                Height = size,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Stretch = Stretch.Uniform
-            };
-            return path;
+                StrokeEndLineCap = PenLineCap.Round
+            });
+            vb.Child = canvas;
+            return vb;
         }
 
         public static FrameworkElement CreateClearIcon(Brush fillBrush, double size = 14)
@@ -3349,7 +3592,7 @@ namespace iMShare
 
         // Upload View Controls
         private Grid _uploadGrid;
-        private Button _btnSendFile;
+        private Grid _emptyDropHero;
         private StackPanel _spUploadQueue;
         private Border _borderUploadThumb;
         private Image _imgUploadFileThumb;
@@ -3403,6 +3646,7 @@ namespace iMShare
         private TextBlock _lblDownloadPercent;
         private TextBlock _lblDownloadSpeed;
         private TextBlock _lblDownloadETA;
+        private TextBlock _lblDownloadDest;
 
         // Title Bar Status Badge Controls
         private Border _statusPillBorder;
@@ -3475,15 +3719,15 @@ namespace iMShare
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
-            Width = 720;
-            Height = 620;
-            MinWidth = 640;
-            MinHeight = 540;
+            Width = 760;
+            Height = 650;
+            MinWidth = 660;
+            MinHeight = 560;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
             RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
@@ -3657,13 +3901,13 @@ namespace iMShare
                 Text = "iMShare",
                 Foreground = Brushes.White,
                 FontWeight = FontWeights.Bold,
-                FontSize = 14.5,
+                FontSize = 15.5,
                 VerticalAlignment = VerticalAlignment.Center
             };
             TextBlock tbTitleSep = new TextBlock
             {
-                Text = " | ",
-                Foreground = new SolidColorBrush(Color.FromArgb(180, 160, 175, 200)),
+                Text = "  •  ",
+                Foreground = new SolidColorBrush(Color.FromArgb(145, 160, 175, 200)),
                 FontWeight = FontWeights.Normal,
                 FontSize = 14,
                 VerticalAlignment = VerticalAlignment.Center
@@ -3673,7 +3917,7 @@ namespace iMShare
                 Text = "Download",
                 Foreground = new SolidColorBrush(Color.FromArgb(245, 240, 245, 255)),
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 14,
+                FontSize = 15,
                 VerticalAlignment = VerticalAlignment.Center
             };
             Border versionBadge = new Border
@@ -3682,16 +3926,16 @@ namespace iMShare
                 Background = new SolidColorBrush(Color.FromArgb(55, 0, 229, 255)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(110, 0, 229, 255)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(6, 2, 6, 2),
-                Margin = new Thickness(8, 1, 0, 0),
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(9, 1, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
             versionBadge.Child = new TextBlock
             {
                 Text = AppUpdaterService.CurrentVersion,
                 Foreground = new SolidColorBrush(Color.FromRgb(125, 235, 255)),
-                FontSize = 9.5,
-                FontWeight = FontWeights.Bold
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold
             };
             spTitleLeft.Children.Add(tbTitleBold);
             spTitleLeft.Children.Add(tbTitleSep);
@@ -3699,24 +3943,24 @@ namespace iMShare
             spTitleLeft.Children.Add(versionBadge);
 
             var spGitHubBtn = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            spGitHubBtn.Children.Add(UIStyles.CreateGitHubIcon(Brushes.White, 12));
+            spGitHubBtn.Children.Add(UIStyles.CreateGitHubIcon(Brushes.White, 13.5));
             spGitHubBtn.Children.Add(new TextBlock
             {
                 Text = "GitHub",
-                FontSize = 10.5,
+                FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
-                Margin = new Thickness(5, 0, 0, 0),
+                Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             });
             Button btnGitHub = new Button
             {
                 Content = spGitHubBtn,
-                Height = 24,
-                Padding = new Thickness(8, 0, 8, 0),
+                Height = 26,
+                Padding = new Thickness(9, 0, 9, 0),
                 Margin = new Thickness(8, 1, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 ToolTip = "Open GitHub Repo (iMAboud/iMShare-Beta)",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 168, 85, 247), Color.FromArgb(80, 168, 85, 247), Color.FromArgb(115, 168, 85, 247), Colors.White, 12)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 168, 85, 247), Color.FromArgb(80, 168, 85, 247), Color.FromArgb(115, 168, 85, 247), Colors.White, 13)
             };
             btnGitHub.Click += (s, e) =>
             {
@@ -3779,12 +4023,12 @@ namespace iMShare
             // Status Badge Pill: ● Ready  ılı
             _statusPillBorder = new Border
             {
-                Height = 28,
-                CornerRadius = new CornerRadius(8),
+                Height = 30,
+                CornerRadius = new CornerRadius(9),
                 Background = new SolidColorBrush(Color.FromArgb(220, 26, 29, 38)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 0, 12, 0),
+                Padding = new Thickness(11, 0, 12, 0),
                 Margin = new Thickness(0, 0, 8, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -3797,10 +4041,10 @@ namespace iMShare
 
             _statusDot = new Ellipse
             {
-                Width = 7.5,
-                Height = 7.5,
+                Width = 8.5,
+                Height = 8.5,
                 Fill = new SolidColorBrush(Color.FromRgb(74, 222, 128)),
-                Margin = new Thickness(0, 0, 7, 0),
+                Margin = new Thickness(0, 0, 8, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
 
@@ -3808,7 +4052,7 @@ namespace iMShare
             {
                 Text = "Ready",
                 Foreground = Brushes.White,
-                FontSize = 11,
+                FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 8, 0)
@@ -3818,7 +4062,7 @@ namespace iMShare
             {
                 Text = "ılı",
                 Foreground = new SolidColorBrush(Color.FromArgb(200, 160, 175, 205)),
-                FontSize = 11,
+                FontSize = 12,
                 FontWeight = FontWeights.Normal,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -3831,10 +4075,11 @@ namespace iMShare
             _btnSwitchMode = new Button
             {
                 Content = "⇄  Upload",
-                Width = 92,
-                Height = 28,
+                Width = 104,
+                Height = 30,
                 Margin = new Thickness(0, 0, 6, 0),
-                FontSize = 11.5,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
                 Style = UIStyles.CreateGradientButtonStyle(
                     new SolidColorBrush(Color.FromArgb(70, 0, 180, 216)),
                     new SolidColorBrush(Color.FromArgb(110, 0, 180, 216)),
@@ -3857,12 +4102,12 @@ namespace iMShare
 
             _btnSettings = new Button
             {
-                Content = UIStyles.CreateSettingsIcon(Brushes.White, 14),
-                Width = 32,
-                Height = 28,
+                Content = UIStyles.CreateSettingsIcon(Brushes.White, 16),
+                Width = 34,
+                Height = 30,
                 Margin = new Thickness(0, 0, 6, 0),
                 ToolTip = "Settings",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(52, 255, 255, 255), Color.FromArgb(80, 255, 255, 255), Colors.White, 6)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(52, 255, 255, 255), Color.FromArgb(80, 255, 255, 255), Colors.White, 7)
             };
             _btnSettings.Click += (s, e) =>
             {
@@ -3873,12 +4118,12 @@ namespace iMShare
 
             _btnMin = new Button
             {
-                Content = UIStyles.CreateMinIcon(Brushes.White, 12),
-                Width = 36,
-                Height = 28,
+                Content = UIStyles.CreateMinIcon(Brushes.White, 13),
+                Width = 38,
+                Height = 30,
                 Margin = new Thickness(0, 0, 2, 0),
                 ToolTip = "Minimize",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Colors.White, 6)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Colors.White, 7)
             };
             _btnMin.Click += (s, e) =>
             {
@@ -3888,12 +4133,12 @@ namespace iMShare
 
             _btnMax = new Button
             {
-                Content = UIStyles.CreateMaxIcon(Brushes.White, 12),
-                Width = 36,
-                Height = 28,
+                Content = UIStyles.CreateMaxIcon(Brushes.White, 13),
+                Width = 38,
+                Height = 30,
                 Margin = new Thickness(0, 0, 2, 0),
                 ToolTip = "Maximize",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Colors.White, 6)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 255, 255, 255), Color.FromArgb(26, 255, 255, 255), Color.FromArgb(44, 255, 255, 255), Colors.White, 7)
             };
             _btnMax.Click += (s, e) =>
             {
@@ -3902,11 +4147,11 @@ namespace iMShare
 
             _btnClose = new Button
             {
-                Content = UIStyles.CreateCloseIcon(Brushes.White, 11),
-                Width = 36,
-                Height = 28,
+                Content = UIStyles.CreateCloseIcon(Brushes.White, 12),
+                Width = 38,
+                Height = 30,
                 ToolTip = "Close",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 196, 43, 28), Color.FromRgb(196, 43, 28), Color.FromRgb(175, 35, 22), Colors.White, 6)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(0, 196, 43, 28), Color.FromRgb(196, 43, 28), Color.FromRgb(175, 35, 22), Colors.White, 7)
             };
             _btnClose.Click += (s, e) =>
             {
@@ -4038,14 +4283,27 @@ namespace iMShare
             topActionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel spTopLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Border uploadBadgePill = new Border
+            {
+                Width = 28,
+                Height = 28,
+                CornerRadius = new CornerRadius(7),
+                Background = new SolidColorBrush(Color.FromArgb(38, 168, 85, 247)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(95, 0, 229, 255)),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = UIStyles.CreateUploadIcon(new SolidColorBrush(Color.FromRgb(0, 229, 255)), 15)
+            };
             TextBlock tbUploadBadge = new TextBlock
             {
-                Text = "📤  Upload Files & Folders",
+                Text = "Upload Files & Folders",
                 Foreground = Brushes.White,
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 12.5,
+                FontSize = 14.5,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            spTopLeft.Children.Add(uploadBadgePill);
             spTopLeft.Children.Add(tbUploadBadge);
             topActionBar.Children.Add(spTopLeft);
             Grid.SetColumn(spTopLeft, 0);
@@ -4059,10 +4317,10 @@ namespace iMShare
             _btnCompressToggle = new Button
             {
                 Content = "Compress: OFF",
-                Height = 30,
-                Padding = new Thickness(11, 0, 11, 0),
+                Height = 31,
+                Padding = new Thickness(12, 0, 12, 0),
                 Margin = new Thickness(0, 0, 6, 0),
-                FontSize = 11,
+                FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 ToolTip = "Optional zip compression before upload (toggleable anytime)"
             };
@@ -4071,12 +4329,12 @@ namespace iMShare
             spUploadActions.Children.Add(_btnCompressToggle);
 
             StackPanel spCopyQuick = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            spCopyQuick.Children.Add(UIStyles.CreateCopyIcon(Brushes.White, 12));
+            spCopyQuick.Children.Add(UIStyles.CreateCopyIcon(Brushes.White, 14));
             spCopyQuick.Children.Add(new TextBlock
             {
                 Text = "Code",
-                Margin = new Thickness(5, 0, 0, 0),
-                FontSize = 11,
+                Margin = new Thickness(6, 0, 0, 0),
+                FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Brushes.White,
                 VerticalAlignment = VerticalAlignment.Center
@@ -4084,8 +4342,8 @@ namespace iMShare
             _btnCopyUploadCode = new Button
             {
                 Content = spCopyQuick,
-                Height = 28,
-                Padding = new Thickness(10, 0, 10, 0),
+                Height = 31,
+                Padding = new Thickness(12, 0, 12, 0),
                 Margin = new Thickness(0, 0, 6, 0),
                 ToolTip = "Copy upload secret code",
                 Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(30, 0, 229, 255), Color.FromArgb(75, 0, 229, 255), Color.FromArgb(115, 0, 229, 255), Colors.White, 8)
@@ -4096,9 +4354,9 @@ namespace iMShare
 
             _btnClearUpload = new Button
             {
-                Content = UIStyles.CreateClearIcon(Brushes.White, 14),
-                Width = 30,
-                Height = 28,
+                Content = UIStyles.CreateClearIcon(Brushes.White, 15),
+                Width = 32,
+                Height = 31,
                 ToolTip = "Clear Upload",
                 Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(24, 255, 255, 255), Color.FromArgb(140, 230, 70, 70), Color.FromArgb(180, 230, 70, 70), Colors.White, 8)
             };
@@ -4132,13 +4390,13 @@ namespace iMShare
 
             _borderUploadThumb = new Border
             {
-                Width = 28,
-                Height = 28,
-                CornerRadius = new CornerRadius(6),
+                Width = 34,
+                Height = 34,
+                CornerRadius = new CornerRadius(7),
                 Background = new SolidColorBrush(Color.FromArgb(70, 0, 180, 216)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(120, 0, 229, 255)),
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 8, 0),
+                Margin = new Thickness(0, 0, 10, 0),
                 ClipToBounds = true,
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed
@@ -4156,8 +4414,8 @@ namespace iMShare
             {
                 Text = "No File Selected",
                 Foreground = Brushes.White,
-                FontWeight = FontWeights.Bold,
-                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 14.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
@@ -4165,7 +4423,7 @@ namespace iMShare
             {
                 Text = "",
                 Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153)),
-                FontSize = 11.5,
+                FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0, 0, 0)
@@ -4183,7 +4441,7 @@ namespace iMShare
             {
                 CornerRadius = new CornerRadius(4),
                 Background = new SolidColorBrush(Color.FromArgb(200, 24, 32, 46)),
-                Height = 6,
+                Height = 7,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 ClipToBounds = true,
                 Margin = new Thickness(0, 0, 0, 6)
@@ -4213,9 +4471,9 @@ namespace iMShare
             speedEtaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             speedEtaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            _lblUploadETA = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromArgb(200, 180, 195, 220)), FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Left };
-            _lblUploadPercent = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromRgb(0, 235, 255)), FontWeight = FontWeights.Bold, FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center };
-            _lblUploadSpeed = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromArgb(200, 180, 195, 220)), FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Right };
+            _lblUploadETA = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromArgb(200, 180, 195, 220)), FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Left };
+            _lblUploadPercent = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromRgb(0, 235, 255)), FontWeight = FontWeights.Bold, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center };
+            _lblUploadSpeed = new TextBlock { Text = "", Foreground = new SolidColorBrush(Color.FromArgb(200, 180, 195, 220)), FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Right };
 
             speedEtaGrid.Children.Add(_lblUploadETA);
             Grid.SetColumn(_lblUploadETA, 0);
@@ -4259,22 +4517,23 @@ namespace iMShare
             Grid.SetRow(activeCard, 1);
 
             // Queue Header Bar with "Merge All" Action Button
-            Grid queueHeaderBar = new Grid { Margin = new Thickness(2, 4, 2, 6) };
+            Grid queueHeaderBar = new Grid { Margin = new Thickness(2, 6, 2, 8) };
             queueHeaderBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             queueHeaderBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel spQueueTitle = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            TextBlock tbQueueIcon = new TextBlock { Text = "📋  ", Foreground = new SolidColorBrush(Color.FromArgb(200, 160, 175, 200)), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            _lblQueueHeader = new TextBlock { Text = "Transfer Queue", Foreground = Brushes.White, FontWeight = FontWeights.SemiBold, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            spQueueTitle.Children.Add(tbQueueIcon);
+            var queueHeaderIcon = UIStyles.CreateQueueListIcon(new SolidColorBrush(Color.FromRgb(175, 195, 225)), 16);
+            queueHeaderIcon.Margin = new Thickness(0, 0, 8, 0);
+            _lblQueueHeader = new TextBlock { Text = "Transfer Queue", Foreground = Brushes.White, FontWeight = FontWeights.SemiBold, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center };
+            spQueueTitle.Children.Add(queueHeaderIcon);
             spQueueTitle.Children.Add(_lblQueueHeader);
 
             _btnMergeUpload = new Button
             {
                 Content = "⚡ Merge All",
-                Height = 26,
+                Height = 28,
                 Padding = new Thickness(14, 0, 14, 0),
-                FontSize = 11,
+                FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 ToolTip = "Merge active and queued items into a single transfer batch",
                 Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(35, 138, 92, 246), Color.FromArgb(95, 138, 92, 246), Color.FromArgb(145, 138, 92, 246), Color.FromRgb(200, 165, 255), 8)
@@ -4290,16 +4549,19 @@ namespace iMShare
             uploadMainGrid.Children.Add(queueHeaderBar);
             Grid.SetRow(queueHeaderBar, 2);
 
-            // Queue Items & Drop Zone Container
+            // Queue Items & Interactive Click/Drop Zone Container (No Upload button needed!)
+            SolidColorBrush dropBgNormal = new SolidColorBrush(Color.FromArgb(205, 19, 22, 31));
+            SolidColorBrush dropBgHover = new SolidColorBrush(Color.FromArgb(228, 25, 30, 44));
             _queueDropContainer = new Border
             {
-                CornerRadius = new CornerRadius(10),
-                Background = new SolidColorBrush(Color.FromArgb(200, 21, 24, 32)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
+                CornerRadius = new CornerRadius(12),
+                Background = dropBgNormal,
+                BorderBrush = new SolidColorBrush(Color.FromArgb(34, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 0, 8),
-                Padding = new Thickness(8, 8, 8, 8),
+                Margin = new Thickness(0, 0, 0, 10),
+                Padding = new Thickness(10),
                 AllowDrop = true,
+                Cursor = Cursors.Hand,
                 RenderTransformOrigin = new Point(0.5, 0.5)
             };
             _queueDropScale = new ScaleTransform(1.0, 1.0);
@@ -4308,22 +4570,51 @@ namespace iMShare
             _queueDropContainer.DragOver += Upload_DragOver;
             _queueDropContainer.DragLeave += Upload_DragLeave;
             _queueDropContainer.Drop += Upload_Drop;
+            _queueDropContainer.MouseEnter += (s, e) => { _queueDropContainer.Background = dropBgHover; };
+            _queueDropContainer.MouseLeave += (s, e) => { _queueDropContainer.Background = dropBgNormal; };
+            _queueDropContainer.MouseLeftButtonUp += (s, e) =>
+            {
+                if (!IsClickedInsideButton(e.OriginalSource as DependencyObject, _queueDropContainer))
+                {
+                    OpenFilePickerForUpload();
+                    e.Handled = true;
+                }
+            };
+
+            var dropCm = new ContextMenu
+            {
+                Background = new SolidColorBrush(Color.FromArgb(245, 24, 26, 34)),
+                BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(120, 0, 180, 216), Color.FromArgb(100, 156, 106, 222)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4)
+            };
+            var miDropFiles = new MenuItem { Header = "📄  Select Files...", Foreground = Brushes.White, FontSize = 12.5, Padding = new Thickness(10, 6, 10, 6) };
+            miDropFiles.Click += (s, ev) => OpenFilePickerForUpload();
+            var miDropFolder = new MenuItem { Header = "📁  Select Folder...", Foreground = Brushes.White, FontSize = 12.5, Padding = new Thickness(10, 6, 10, 6) };
+            miDropFolder.Click += (s, ev) => OpenFolderPickerForUpload();
+            dropCm.Items.Add(miDropFiles);
+            dropCm.Items.Add(miDropFolder);
+            _queueDropContainer.ContextMenu = dropCm;
 
             Grid gQueueRoot = new Grid();
-            gQueueRoot.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            gQueueRoot.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            // Dotted border layer
+            // Cyan-to-violet gradient dashed drop zone outline
+            var dashedBrush = new LinearGradientBrush(
+                new GradientStopCollection
+                {
+                    new GradientStop(Color.FromArgb(145, 0, 229, 255), 0.0),
+                    new GradientStop(Color.FromArgb(145, 168, 85, 247), 1.0)
+                },
+                new Point(0, 0), new Point(1, 1));
             System.Windows.Shapes.Rectangle queueDashedBorder = new System.Windows.Shapes.Rectangle
             {
-                RadiusX = 10,
-                RadiusY = 10,
-                Stroke = new SolidColorBrush(Color.FromArgb(95, 0, 210, 245)),
-                StrokeThickness = 1.2,
-                StrokeDashArray = new DoubleCollection { 4, 3 },
+                RadiusX = 11,
+                RadiusY = 11,
+                Stroke = dashedBrush,
+                StrokeThickness = 1.5,
+                StrokeDashArray = new DoubleCollection { 4.5, 3.5 },
                 IsHitTestVisible = false
             };
-            Grid.SetRowSpan(queueDashedBorder, 2);
             gQueueRoot.Children.Add(queueDashedBorder);
 
             // Queue ScrollViewer
@@ -4331,57 +4622,53 @@ namespace iMShare
             {
                 Style = UIStyles.CreateModernScrollViewerStyle(),
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Margin = new Thickness(4, 4, 4, 6)
+                Margin = new Thickness(6)
             };
             _spUploadQueue = new StackPanel();
             svQueue.Content = _spUploadQueue;
             gQueueRoot.Children.Add(svQueue);
-            Grid.SetRow(svQueue, 0);
 
-            // Upload Button Centered at Bottom of Queue (Raised with bottom margin so not touching container border)
-            var sendBrush = new LinearGradientBrush(Color.FromRgb(138, 92, 246), Color.FromRgb(0, 210, 245), new Point(0, 0.5), new Point(1, 0.5));
-            var sendHover = new LinearGradientBrush(Color.FromRgb(160, 110, 255), Color.FromRgb(0, 235, 255), new Point(0, 0.5), new Point(1, 0.5));
-            var sendPress = new LinearGradientBrush(Color.FromRgb(115, 75, 215), Color.FromRgb(0, 180, 216), new Point(0, 0.5), new Point(1, 0.5));
-
-            StackPanel spSendContent = new StackPanel
+            // Centered Hero Empty State (Clickable anywhere via _queueDropContainer)
+            _emptyDropHero = new Grid
             {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center
-            };
-            spSendContent.Children.Add(UIStyles.CreateUploadIcon(Brushes.White, 14));
-            TextBlock tbSendLabel = new TextBlock
-            {
-                Text = "Upload",
-                Foreground = Brushes.White,
-                FontWeight = FontWeights.Bold,
-                FontSize = 13,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 0, 0, 0),
-                Effect = new DropShadowEffect
-                {
-                    Color = Colors.Black,
-                    BlurRadius = 4,
-                    ShadowDepth = 1,
-                    Opacity = 0.95
-                }
-            };
-            spSendContent.Children.Add(tbSendLabel);
-
-            _btnSendFile = new Button
-            {
-                Content = spSendContent,
-                Height = 36,
-                Padding = new Thickness(28, 0, 28, 0),
-                Margin = new Thickness(0, 6, 0, 12),
+                IsHitTestVisible = false,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Style = UIStyles.CreateGradientButtonStyle(sendBrush, sendHover, sendPress, Colors.White, 8)
+                VerticalAlignment = VerticalAlignment.Center
             };
-            _btnSendFile.Click += BtnSendFile_Click;
-            UIStyles.AttachHoverGlow(_btnSendFile, Color.FromRgb(0, 210, 245), 6, 16, 0.35, 0.75);
-
-            gQueueRoot.Children.Add(_btnSendFile);
-            Grid.SetRow(_btnSendFile, 1);
+            StackPanel spHero = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            spHero.Children.Add(UIStyles.CreateUploadCloudHeroIcon(84));
+            spHero.Children.Add(new TextBlock
+            {
+                Text = "Drag & drop files or folders here",
+                Foreground = Brushes.White,
+                FontSize = 17,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 12, 0, 0)
+            });
+            spHero.Children.Add(new TextBlock
+            {
+                Text = "or click anywhere to browse from your device",
+                Foreground = new SolidColorBrush(Color.FromRgb(160, 178, 206)),
+                FontSize = 13,
+                FontWeight = FontWeights.Normal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 5, 0, 0)
+            });
+            spHero.Children.Add(new TextBlock
+            {
+                Text = "Supports multiple files  •  Right-click for folder  •  Ctrl+V",
+                Foreground = new SolidColorBrush(Color.FromRgb(118, 134, 162)),
+                FontSize = 11.5,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 9, 0, 0)
+            });
+            _emptyDropHero.Children.Add(spHero);
+            gQueueRoot.Children.Add(_emptyDropHero);
 
             _queueDropContainer.Child = gQueueRoot;
             uploadMainGrid.Children.Add(_queueDropContainer);
@@ -4394,7 +4681,7 @@ namespace iMShare
                 Background = new SolidColorBrush(Color.FromArgb(185, 24, 27, 36)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 9, 12, 9),
+                Padding = new Thickness(14, 10, 14, 10),
                 Margin = new Thickness(0, 2, 0, 0)
             };
 
@@ -4403,14 +4690,14 @@ namespace iMShare
             gCodeBottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel spCodeInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            TextBlock tbCodePrompt = new TextBlock { Text = "Your Secret Transfer Code", Foreground = new SolidColorBrush(Color.FromRgb(190, 205, 225)), FontSize = 10.5, FontWeight = FontWeights.Medium };
+            TextBlock tbCodePrompt = new TextBlock { Text = "Your Secret Transfer Code", Foreground = new SolidColorBrush(Color.FromRgb(190, 205, 225)), FontSize = 11.5, FontWeight = FontWeights.Medium };
             _txtUploadPath = new TextBox
             {
                 Text = _settingsService.Settings.code ?? "",
                 IsReadOnly = true,
                 Foreground = new SolidColorBrush(Color.FromRgb(0, 235, 255)),
                 FontWeight = FontWeights.Bold,
-                FontSize = 13,
+                FontSize = 14.5,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Margin = new Thickness(0, 2, 0, 0)
@@ -4420,11 +4707,11 @@ namespace iMShare
 
             Button btnCopyCode = new Button
             {
-                Content = UIStyles.CreateCopyIcon(Brushes.White, 14),
-                Width = 32,
-                Height = 32,
+                Content = UIStyles.CreateCopyIcon(Brushes.White, 16),
+                Width = 36,
+                Height = 36,
                 ToolTip = "Copy Code",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 16)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(100, 255, 255, 255), Colors.White, 18)
             };
             btnCopyCode.Click += (s, e) =>
             {
@@ -4448,6 +4735,7 @@ namespace iMShare
 
             uploadOuterBorder.Child = uploadMainGrid;
             _uploadGrid.Children.Add(uploadOuterBorder);
+            RefreshUploadQueueUI();
         }
 
         private void BuildDownloadWpfView()
@@ -4465,7 +4753,7 @@ namespace iMShare
 
             Grid hubMainGrid = new Grid();
             hubMainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            hubMainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(125) });
+            hubMainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(136) });
 
             // --- ROW 0: ORBITAL WHEEL SECTION ---
             Grid orbitContainerGrid = new Grid();
@@ -4504,8 +4792,8 @@ namespace iMShare
             {
                 Text = "Connect to receive files",
                 Foreground = Brushes.White,
-                FontWeight = FontWeights.Bold,
-                FontSize = 14.5,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 17.5,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 3)
             };
@@ -4513,9 +4801,9 @@ namespace iMShare
             TextBlock lblConnectSubtitle = new TextBlock
             {
                 Text = "Enter sender's code or click a friend",
-                Foreground = new SolidColorBrush(Color.FromRgb(185, 198, 218)),
-                FontSize = 10.5,
-                FontWeight = FontWeights.Medium,
+                Foreground = new SolidColorBrush(Color.FromRgb(178, 194, 218)),
+                FontSize = 12.5,
+                FontWeight = FontWeights.Normal,
                 TextAlignment = TextAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 12)
@@ -4524,13 +4812,13 @@ namespace iMShare
             // Fluent Code Input Box (fits cleanly inside the satellite orbit)
             Border pillInputBorder = new Border
             {
-                Width = 196,
-                Height = 40,
-                CornerRadius = new CornerRadius(10),
+                Width = 226,
+                Height = 44,
+                CornerRadius = new CornerRadius(12),
                 Background = new SolidColorBrush(Color.FromArgb(235, 22, 25, 34)),
                 BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(165, 168, 85, 247), Color.FromArgb(155, 0, 229, 255)),
                 BorderThickness = new Thickness(1.2),
-                Padding = new Thickness(12, 2, 4, 2),
+                Padding = new Thickness(14, 2, 5, 2),
                 Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 2, Opacity = 0.35, Color = Color.FromRgb(138, 92, 246) }
             };
 
@@ -4541,8 +4829,8 @@ namespace iMShare
             _lblDownloadPlaceholder = new TextBlock
             {
                 Text = "Enter code...",
-                Foreground = new SolidColorBrush(Color.FromArgb(115, 175, 190, 215)),
-                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(120, 175, 190, 215)),
+                FontSize = 13.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false,
                 Margin = new Thickness(2, 0, 0, 0)
@@ -4550,8 +4838,8 @@ namespace iMShare
 
             _txtDownloadCode = new TextBox
             {
-                Height = 32,
-                FontSize = 12.5,
+                Height = 34,
+                FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Brushes.White,
                 Background = Brushes.Transparent,
@@ -4579,11 +4867,11 @@ namespace iMShare
 
             _btnStartDownload = new Button
             {
-                Content = UIStyles.CreateDownloadIcon(Brushes.White, 14),
-                Width = 30,
-                Height = 30,
+                Content = UIStyles.CreateDownloadIcon(Brushes.White, 17),
+                Width = 34,
+                Height = 34,
                 ToolTip = "Download",
-                Style = UIStyles.CreateGradientButtonStyle(btnGradient, btnGradient, btnGradient, Colors.White, 8),
+                Style = UIStyles.CreateGradientButtonStyle(btnGradient, btnGradient, btnGradient, Colors.White, 9),
                 Margin = new Thickness(2, 0, 0, 0)
             };
             _btnStartDownload.Click += (s, e) => StartDownload();
@@ -4634,7 +4922,34 @@ namespace iMShare
             spCenterHub.Children.Add(lblConnectPrompt);
             spCenterHub.Children.Add(lblConnectSubtitle);
             spCenterHub.Children.Add(pillInputBorder);
+
+            StackPanel spDestRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 9, 0, 0),
+                Cursor = Cursors.Hand
+            };
+            var destIcon = UIStyles.CreateFolderIcon(new SolidColorBrush(Color.FromRgb(125, 215, 240)), 13);
+            destIcon.Margin = new Thickness(0, 0, 6, 0);
+            _lblDownloadDest = new TextBlock
+            {
+                Text = "Saving to: ...",
+                Foreground = new SolidColorBrush(Color.FromRgb(155, 175, 204)),
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            spDestRow.Children.Add(destIcon);
+            spDestRow.Children.Add(_lblDownloadDest);
+            spDestRow.MouseLeftButtonDown += (s, e) =>
+            {
+                string destDir = ResolveActiveDownloadDirectory();
+                OpenInExplorer(destDir, destDir);
+            };
+            spCenterHub.Children.Add(spDestRow);
             spCenterHub.Children.Add(_downloadSuccessCard);
+            UpdateDownloadDestLabel();
 
             orbitContainerGrid.Children.Add(spCenterHub);
             orbitContainerGrid.SizeChanged += (s, e) => UpdateOrbitLayout();
@@ -4694,9 +5009,10 @@ namespace iMShare
 
             // Left: Recent Transfers Label
             StackPanel spRecentTitle = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            TextBlock tbClockIcon = new TextBlock { Text = "🕒  ", Foreground = new SolidColorBrush(Color.FromRgb(200, 215, 240)), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            TextBlock lblRecentTitle = new TextBlock { Text = "Recent Transfers", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            spRecentTitle.Children.Add(tbClockIcon);
+            var recentClockIcon = UIStyles.CreateClockIcon(new SolidColorBrush(Color.FromRgb(180, 200, 232)), 15);
+            recentClockIcon.Margin = new Thickness(0, 0, 8, 0);
+            TextBlock lblRecentTitle = new TextBlock { Text = "Recent Transfers", Foreground = Brushes.White, FontWeight = FontWeights.SemiBold, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center };
+            spRecentTitle.Children.Add(recentClockIcon);
             spRecentTitle.Children.Add(lblRecentTitle);
 
             // Middle: Live Progress Info (Percentage + Speed + ETA aligned with title)
@@ -4713,7 +5029,7 @@ namespace iMShare
                 Text = "",
                 Foreground = new SolidColorBrush(Color.FromRgb(0, 235, 255)),
                 FontWeight = FontWeights.Bold,
-                FontSize = 11.5,
+                FontSize = 12.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 8, 0)
             };
@@ -4722,7 +5038,7 @@ namespace iMShare
             {
                 Text = "",
                 Foreground = new SolidColorBrush(Color.FromArgb(220, 185, 200, 220)),
-                FontSize = 10.5,
+                FontSize = 11.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 8, 0)
             };
@@ -4731,7 +5047,7 @@ namespace iMShare
             {
                 Text = "",
                 Foreground = new SolidColorBrush(Color.FromArgb(190, 165, 180, 205)),
-                FontSize = 10.5,
+                FontSize = 11.5,
                 VerticalAlignment = VerticalAlignment.Center
             };
 
@@ -4741,11 +5057,11 @@ namespace iMShare
 
             _btnClearHistory = new Button
             {
-                Content = UIStyles.CreateClearIcon(Brushes.White, 12),
-                Width = 26,
-                Height = 26,
+                Content = UIStyles.CreateClearIcon(Brushes.White, 14),
+                Width = 28,
+                Height = 28,
                 ToolTip = "Clear History",
-                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(140, 239, 68, 68), Color.FromArgb(190, 239, 68, 68), Colors.White, 13)
+                Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(140, 239, 68, 68), Color.FromArgb(190, 239, 68, 68), Colors.White, 14)
             };
             _btnClearHistory.Click += (s, e) => ClearDownloadHistory();
             UIStyles.AttachHoverGlow(_btnClearHistory, Color.FromRgb(239, 68, 68), 8, 18, 0.45, 0.95);
@@ -4828,6 +5144,7 @@ namespace iMShare
                     Color.FromRgb(185, 135, 255), 8);
                 UIStyles.AttachHoverGlow(_btnSwitchMode, Color.FromRgb(185, 135, 255), 4, 12, 0.30, 0.65);
 
+                RefreshUploadQueueUI();
                 if (!_isUploadWorking && _uploadQueue.Count > 0)
                 {
                     ProcessNextUpload();
@@ -4854,76 +5171,128 @@ namespace iMShare
                     if (_lblDownloadPlaceholder != null) _lblDownloadPlaceholder.Visibility = Visibility.Collapsed;
                 }
 
+                UpdateDownloadDestLabel();
                 LoadDownloadHistoryUI();
                 LoadFriendsUI();
             }
         }
 
         #region Upload Logic
-        private void BtnSendFile_Click(object sender, RoutedEventArgs e)
+        private static bool IsClickedInsideButton(DependencyObject source, DependencyObject stopAt)
+        {
+            var cur = source;
+            while (cur != null && cur != stopAt)
+            {
+                if (cur is System.Windows.Controls.Primitives.ButtonBase) return true;
+                if (cur is Visual || cur is System.Windows.Media.Media3D.Visual3D)
+                {
+                    cur = VisualTreeHelper.GetParent(cur);
+                }
+                else
+                {
+                    cur = LogicalTreeHelper.GetParent(cur);
+                }
+            }
+            return false;
+        }
+
+        private void OpenFilePickerForUpload()
         {
             try
             {
-                var cm = new ContextMenu
+                var ofd = new System.Windows.Forms.OpenFileDialog { Title = "Select Files to Send", Multiselect = true };
+                if (ofd.ShowDialog() == System.Windows.Forms.DialogResult.OK && ofd.FileNames != null && ofd.FileNames.Length > 0)
                 {
-                    Background = new SolidColorBrush(Color.FromArgb(245, 24, 26, 34)),
-                    BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(120, 0, 180, 216), Color.FromArgb(100, 156, 106, 222)),
-                    BorderThickness = new Thickness(1),
-                    Padding = new Thickness(4)
-                };
-
-                var miFile = new MenuItem
-                {
-                    Header = "📄  Select Files...",
-                    Foreground = Brushes.White,
-                    FontSize = 12.5,
-                    Padding = new Thickness(10, 6, 10, 6)
-                };
-                miFile.Click += (s, ev) =>
-                {
-                    try
-                    {
-                        var ofd = new System.Windows.Forms.OpenFileDialog { Title = "Select Files to Send", Multiselect = true };
-                        if (ofd.ShowDialog() == System.Windows.Forms.DialogResult.OK && ofd.FileNames != null && ofd.FileNames.Length > 0)
-                        {
-                            AppLogger.Log("OpenFileDialog: selected " + ofd.FileNames.Length + " file(s)");
-                            AddPathsToUploadQueue(ofd.FileNames.ToList());
-                        }
-                    }
-                    catch (Exception ex) { AppLogger.LogException("PickFiles", ex); }
-                };
-
-                var miFolder = new MenuItem
-                {
-                    Header = "📁  Select Folder...",
-                    Foreground = Brushes.White,
-                    FontSize = 12.5,
-                    Padding = new Thickness(10, 6, 10, 6)
-                };
-                miFolder.Click += (s, ev) =>
-                {
-                    try
-                    {
-                        var fbd = new System.Windows.Forms.FolderBrowserDialog { Description = "Select Folder to Send", ShowNewFolderButton = false };
-                        if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
-                        {
-                            AppLogger.Log("FolderBrowserDialog: selected folder: " + fbd.SelectedPath);
-                            AddPathsToUploadQueue(new List<string> { fbd.SelectedPath });
-                        }
-                    }
-                    catch (Exception ex) { AppLogger.LogException("PickFolder", ex); }
-                };
-
-                cm.Items.Add(miFile);
-                cm.Items.Add(miFolder);
-                cm.PlacementTarget = _btnSendFile;
-                cm.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
-                cm.IsOpen = true;
+                    AppLogger.Log("OpenFileDialog: selected " + ofd.FileNames.Length + " file(s)");
+                    AddPathsToUploadQueue(ofd.FileNames.ToList());
+                }
             }
             catch (Exception ex)
             {
-                AppLogger.LogException("BtnSendFile_Click", ex);
+                AppLogger.LogException("OpenFilePickerForUpload", ex);
             }
+        }
+
+        private void OpenFolderPickerForUpload()
+        {
+            try
+            {
+                var fbd = new System.Windows.Forms.FolderBrowserDialog { Description = "Select Folder to Send", ShowNewFolderButton = false };
+                if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
+                {
+                    AppLogger.Log("FolderBrowserDialog: selected folder: " + fbd.SelectedPath);
+                    AddPathsToUploadQueue(new List<string> { fbd.SelectedPath });
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogException("OpenFolderPickerForUpload", ex);
+            }
+        }
+
+        private string ResolveActiveDownloadDirectory()
+        {
+            string chosen = null;
+            if (!string.IsNullOrEmpty(_explicitDownloadDir))
+            {
+                chosen = _explicitDownloadDir.Trim().Trim('"');
+            }
+            else if (_settingsService.Settings.use_custom_download_dir && !string.IsNullOrEmpty(_settingsService.Settings.custom_download_dir))
+            {
+                chosen = _settingsService.Settings.custom_download_dir.Trim().Trim('"');
+            }
+            else
+            {
+                string cwd = "";
+                try { cwd = Directory.GetCurrentDirectory(); } catch { }
+                string baseTrimmed = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+                string sysTrimmed = "";
+                try { sysTrimmed = Environment.SystemDirectory.TrimEnd('\\', '/'); } catch { }
+                string cwdTrimmed = (cwd ?? "").TrimEnd('\\', '/');
+                if (!string.IsNullOrEmpty(cwdTrimmed) && Directory.Exists(cwd) &&
+                    !string.Equals(cwdTrimmed, baseTrimmed, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(cwdTrimmed, sysTrimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    chosen = cwd;
+                }
+                else
+                {
+                    chosen = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                }
+            }
+
+            if (!string.IsNullOrEmpty(chosen) && chosen.Length > 3)
+            {
+                chosen = chosen.TrimEnd('\\', '/');
+            }
+            return chosen;
+        }
+
+        private void UpdateDownloadDestLabel()
+        {
+            if (_lblDownloadDest == null) return;
+            try
+            {
+                string dest = ResolveActiveDownloadDirectory();
+                if (string.IsNullOrEmpty(dest))
+                {
+                    _lblDownloadDest.Text = "Saving to: Default";
+                    return;
+                }
+                string folderName = Path.GetFileName(dest.TrimEnd('\\', '/'));
+                if (string.IsNullOrEmpty(folderName)) folderName = dest;
+                _lblDownloadDest.Text = "Saving to: " + folderName;
+                _lblDownloadDest.ToolTip = "Downloads save directly to:\n" + dest + "\n(Click to open folder)";
+            }
+            catch { }
+        }
+
+        private static string FormatCrocOutArg(string dir)
+        {
+            string d = (dir ?? "").Trim().Trim('"');
+            if (d.Length > 3) d = d.TrimEnd('\\', '/');
+            if (d.Length == 3 && d[1] == ':' && d[2] == '\\') d = d + "\\";
+            return d;
         }
 
         public void AddPathsToUploadQueue(List<string> paths)
@@ -5206,35 +5575,10 @@ namespace iMShare
 
             if (_uploadQueue.Count == 0)
             {
-                Border emptyBox = new Border
-                {
-                    Height = 65,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Margin = new Thickness(0, 8, 0, 0)
-                };
-                StackPanel spEmpty = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-                TextBlock tbEmptyIcon = new TextBlock
-                {
-                    Text = "📂  Drop files or folders here",
-                    Foreground = new SolidColorBrush(Color.FromArgb(150, 160, 175, 200)),
-                    FontSize = 12,
-                    HorizontalAlignment = HorizontalAlignment.Center
-                };
-                TextBlock tbEmptySub = new TextBlock
-                {
-                    Text = "or click Upload, or press Ctrl+V",
-                    Foreground = new SolidColorBrush(Color.FromArgb(115, 150, 165, 190)),
-                    FontSize = 10.5,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Margin = new Thickness(0, 3, 0, 0)
-                };
-                spEmpty.Children.Add(tbEmptyIcon);
-                spEmpty.Children.Add(tbEmptySub);
-                emptyBox.Child = spEmpty;
-                _spUploadQueue.Children.Add(emptyBox);
+                if (_emptyDropHero != null) _emptyDropHero.Visibility = Visibility.Visible;
                 return;
             }
+            if (_emptyDropHero != null) _emptyDropHero.Visibility = Visibility.Collapsed;
 
             for (int i = 0; i < _uploadQueue.Count; i++)
             {
@@ -5247,27 +5591,27 @@ namespace iMShare
                     Background = new SolidColorBrush(Color.FromArgb(140, 24, 28, 38)),
                     BorderBrush = UIStyles.CreateBorderGradient(Color.FromArgb(40, 255, 255, 255), Color.FromArgb(10, 255, 255, 255)),
                     BorderThickness = new Thickness(1),
-                    Height = 44,
+                    Height = 48,
                     Margin = new Thickness(0, 0, 0, 6),
-                    Padding = new Thickness(8, 0, 8, 0)
+                    Padding = new Thickness(10, 0, 10, 0)
                 };
 
                 Grid g = new Grid();
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
                 g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 Border iconHolder = new Border
                 {
-                    Width = 22,
-                    Height = 22,
-                    CornerRadius = new CornerRadius(4),
+                    Width = 26,
+                    Height = 26,
+                    CornerRadius = new CornerRadius(5),
                     Background = new SolidColorBrush(Color.FromArgb(35, 0, 180, 216)),
                     HorizontalAlignment = HorizontalAlignment.Left,
                     VerticalAlignment = VerticalAlignment.Center
                 };
 
-                Image img = new Image { Width = 14, Height = 14, Source = item.IconSource };
+                Image img = new Image { Width = 17, Height = 17, Source = item.IconSource };
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                 if (img.Source != null) iconHolder.Child = img;
                 else
@@ -5275,7 +5619,7 @@ namespace iMShare
                     iconHolder.Child = new TextBlock
                     {
                         Text = "📦",
-                        FontSize = 10,
+                        FontSize = 12,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
                     };
@@ -5284,8 +5628,9 @@ namespace iMShare
                 TextBlock tb = new TextBlock
                 {
                     Text = item.DisplayName + " (" + item.FileSizeText + ")",
-                    Foreground = new SolidColorBrush(Color.FromArgb(230, 235, 240, 250)),
-                    FontSize = 11.5,
+                    Foreground = new SolidColorBrush(Color.FromArgb(235, 238, 242, 252)),
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.Medium,
                     VerticalAlignment = VerticalAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     Margin = new Thickness(6, 0, 6, 0)
@@ -6114,7 +6459,7 @@ namespace iMShare
 
             if (!isSender && !string.IsNullOrEmpty(targetDownloadDir))
             {
-                sb.Append("--out \"" + targetDownloadDir + "\" ");
+                sb.Append("--out \"" + FormatCrocOutArg(targetDownloadDir) + "\" ");
             }
 
             bool hasTransfersFlag = false;
@@ -7220,38 +7565,7 @@ namespace iMShare
 
                 while (globalRetry < maxGlobalRetries && !_isDownloadCancelled && mySessionId == _downloadSessionId && !transferSuccess)
                 {
-                    string targetDownloadDir = null;
-                    if (_settingsService.Settings.use_custom_download_dir && !string.IsNullOrEmpty(_settingsService.Settings.custom_download_dir))
-                    {
-                        targetDownloadDir = _settingsService.Settings.custom_download_dir.Trim().Trim('"');
-                    }
-                    else if (!string.IsNullOrEmpty(_explicitDownloadDir))
-                    {
-                        targetDownloadDir = _explicitDownloadDir.Trim().Trim('"');
-                    }
-                    else
-                    {
-                        string cwd = Directory.GetCurrentDirectory();
-                        if (!string.IsNullOrEmpty(cwd) && !string.Equals(cwd, AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
-                        {
-                            targetDownloadDir = cwd;
-                        }
-                        else
-                        {
-                            string baseDirTest = AppDomain.CurrentDomain.BaseDirectory;
-                            try
-                            {
-                                string probe = Path.Combine(baseDirTest, ".imshare_dl_" + Guid.NewGuid().ToString("N") + ".tmp");
-                                using (var fs = File.Create(probe)) { }
-                                File.Delete(probe);
-                            }
-                            catch
-                            {
-                                targetDownloadDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-                            }
-                        }
-                    }
-
+                    string targetDownloadDir = ResolveActiveDownloadDirectory();
                     if (!string.IsNullOrEmpty(targetDownloadDir))
                     {
                         try { Directory.CreateDirectory(targetDownloadDir); } catch { }
@@ -7270,7 +7584,7 @@ namespace iMShare
                         {
                             FileName = crocBin,
                             Arguments = "--yes --ignore-stdin " + (useRenameConflict ? "--rename " : "--overwrite ") +
-                                (!string.IsNullOrEmpty(targetDownloadDir) ? "--out \"" + targetDownloadDir + "\" " : "") +
+                                (!string.IsNullOrEmpty(targetDownloadDir) ? "--out \"" + FormatCrocOutArg(targetDownloadDir) + "\" " : "") +
                                 "\"" + tokenToUse + "\"",
                             RedirectStandardOutput = true,
                             RedirectStandardError = true,
@@ -8042,7 +8356,7 @@ namespace iMShare
                 {
                     Text = "No recent transfers",
                     Foreground = new SolidColorBrush(Color.FromRgb(165, 180, 205)),
-                    FontSize = 11,
+                    FontSize = 12,
                     FontWeight = FontWeights.Medium,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(8, 0, 0, 0)
@@ -8051,9 +8365,7 @@ namespace iMShare
                 return;
             }
 
-            string customDir = _settingsService.Settings.use_custom_download_dir && !string.IsNullOrEmpty(_settingsService.Settings.custom_download_dir)
-                ? _settingsService.Settings.custom_download_dir.Trim().Trim('"') : null;
-            string defaultDownloadDir = customDir ?? (!string.IsNullOrEmpty(_explicitDownloadDir) ? _explicitDownloadDir : Directory.GetCurrentDirectory());
+            string defaultDownloadDir = ResolveActiveDownloadDirectory();
 
             foreach (var item in sorted)
             {
@@ -8076,14 +8388,14 @@ namespace iMShare
 
                 Border card = new Border
                 {
-                    Height = 52,
-                    MinWidth = 165,
-                    MaxWidth = 245,
-                    CornerRadius = new CornerRadius(8),
+                    Height = 56,
+                    MinWidth = 175,
+                    MaxWidth = 260,
+                    CornerRadius = new CornerRadius(9),
                     Background = cardBg,
                     BorderBrush = cardBorder,
                     BorderThickness = new Thickness(1),
-                    Padding = new Thickness(8, 4, 6, 4),
+                    Padding = new Thickness(9, 4, 7, 4),
                     Margin = new Thickness(0, 0, 8, 0),
                     Cursor = exists ? Cursors.Hand : Cursors.Arrow
                 };
@@ -8091,15 +8403,15 @@ namespace iMShare
                 card.MouseLeave += (s, ev) => { card.Background = cardBg; card.BorderBrush = cardBorder; };
 
                 Grid g = new Grid();
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
                 g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 Border iconHolder = new Border
                 {
-                    Width = 28,
-                    Height = 28,
-                    CornerRadius = new CornerRadius(6),
+                    Width = 30,
+                    Height = 30,
+                    CornerRadius = new CornerRadius(7),
                     Background = new SolidColorBrush(Color.FromArgb(220, 20, 28, 44)),
                     BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
                     BorderThickness = new Thickness(1),
@@ -8114,8 +8426,8 @@ namespace iMShare
                 {
                     Image img = new Image
                     {
-                        Width = 18,
-                        Height = 18,
+                        Width = 20,
+                        Height = 20,
                         Source = iconSrc,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
@@ -8145,7 +8457,7 @@ namespace iMShare
                     Text = displayTitle,
                     Foreground = exists ? Brushes.White : new SolidColorBrush(Color.FromArgb(160, 165, 175, 190)),
                     FontWeight = FontWeights.SemiBold,
-                    FontSize = 11,
+                    FontSize = 12,
                     TextTrimming = TextTrimming.CharacterEllipsis
                 };
 
@@ -8154,7 +8466,7 @@ namespace iMShare
                     Text = !string.IsNullOrEmpty(capturedItem.filesize) ? capturedItem.filesize : "Completed",
                     Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153)),
                     FontWeight = FontWeights.SemiBold,
-                    FontSize = 10
+                    FontSize = 11
                 };
 
                 spText.Children.Add(tbName);
@@ -8169,14 +8481,13 @@ namespace iMShare
                 {
                     Button btnOpenDir = new Button
                     {
-                        Content = "📂",
-                        Width = 24,
-                        Height = 24,
-                        FontSize = 11,
+                        Content = UIStyles.CreateFolderIcon(Brushes.White, 14),
+                        Width = 28,
+                        Height = 28,
                         ToolTip = "Open Containing Folder",
                         Cursor = Cursors.Hand,
                         VerticalAlignment = VerticalAlignment.Center,
-                        Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(55, 0, 210, 245), Color.FromArgb(85, 0, 210, 245), Colors.White, 6)
+                        Style = UIStyles.CreatePillButtonStyle(Color.FromArgb(20, 255, 255, 255), Color.FromArgb(55, 0, 210, 245), Color.FromArgb(85, 0, 210, 245), Colors.White, 7)
                     };
                     btnOpenDir.Click += (s, ev) =>
                     {
@@ -8365,35 +8676,35 @@ namespace iMShare
             double fontSize;
             if (totalNodes <= 3)
             {
-                nodeCircleSize = 64.0;
-                spWidth = 84.0;
-                fontSize = 12.0;
+                nodeCircleSize = 66.0;
+                spWidth = 88.0;
+                fontSize = 13.5;
             }
             else if (totalNodes <= 5)
             {
-                nodeCircleSize = 56.0;
-                spWidth = 74.0;
-                fontSize = 11.0;
+                nodeCircleSize = 58.0;
+                spWidth = 80.0;
+                fontSize = 12.5;
             }
             else if (totalNodes <= 7)
             {
-                nodeCircleSize = 48.0;
-                spWidth = 66.0;
-                fontSize = 10.5;
+                nodeCircleSize = 50.0;
+                spWidth = 72.0;
+                fontSize = 12.0;
             }
             else
             {
-                nodeCircleSize = 42.0;
-                spWidth = 58.0;
-                fontSize = 10.0;
+                nodeCircleSize = 44.0;
+                spWidth = 64.0;
+                fontSize = 11.5;
             }
 
             double cx = w / 2.0;
             double cy = h / 2.0 - 4.0;
 
             // Compute ideal radius ensuring nodes are always within canvas and never overlap center pill
-            double maxAllowedRadius = (Math.Min(w, h) / 2.0) - (nodeCircleSize / 2.0) - 20.0;
-            double radius = Math.Max(120.0, Math.Min(165.0, maxAllowedRadius));
+            double maxAllowedRadius = (Math.Min(w, h) / 2.0) - (nodeCircleSize / 2.0) - 18.0;
+            double radius = Math.Max(130.0, Math.Min(180.0, maxAllowedRadius));
 
             // Crisp dashed orbital circle
             var orbitPath = new Ellipse
@@ -8933,6 +9244,8 @@ namespace iMShare
                 {
                     AppLogger.Log("Settings Dialog saved successfully.");
                     _settingsService.SaveSettings();
+                    UpdateDownloadDestLabel();
+                    LoadDownloadHistoryUI();
                 }
                 else
                 {
@@ -9059,7 +9372,7 @@ namespace iMShare
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
             RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
@@ -9298,7 +9611,7 @@ namespace iMShare
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
             RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
@@ -9847,7 +10160,7 @@ namespace iMShare
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
             RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
@@ -10016,7 +10329,7 @@ namespace iMShare
 
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
             RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);

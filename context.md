@@ -38,14 +38,15 @@
 | Speed, Port, Relay RTT & Live Compression | Done | Added monotonic 5MB log rotation, atomic settings writes, RTT-sorted 3m-cached DoH relay probing, `--no-compress`/`--transfers 8`/conditional `--zip`, optional `Compress: ON/OFF` toggle (before or mid-upload with progress, auto-upload, and peer retry prompt), quick Code copy, `Ctrl+V` file paste, status pill RTT tooltip |
 | Fast Peer Handshake, Fluent Win11 Polish & Automated D1 Session Telemetry | Done | Fixed `_receiverNudgeRestart` dead-strategy loop bug, added `?since=60s` WebSocket replay + 1.6s pre-spawn wait + startup relay RTT pre-warm + 2s heartbeats, refined Windows 11 Fluent window/card/caption surfaces, removed Screen Share/Remote Control/Chat to focus cleanly on single-column file sharing (`720x620`), and added automated paired `sender`/`receiver` session telemetry to Cloudflare D1 (`imshare-telemetry`) |
 | File-Sharing QoL Pack | Done | Added drop-anywhere auto-switch (`_rootBorder.AllowDrop`), Windows taskbar progress (`TaskbarItemInfo`), compression before/after savings delta, elapsed transfer duration + clickable `Open Folder` banner, Fluent Recent Transfers cards with single-click Open Folder & context menu, live friend orbit sending indicator (`ntfy` signal poll) & `Copy Code`, download conflict policy (`--overwrite` vs `--rename`), and `SettingsDialog` Public Relay Health + `Re-probe` |
+| Right-Click Path Fix, Clickable Drop Zone & UI Polish | Done | Fixed `_explicitDownloadDir` priority over Settings custom dir and preserved launch path across `AppUpdaterService` relaunches; added web-redirect updater fallback on GitHub 403 rate limits; removed Upload button and made gradient dashed Transfer Queue box a clickable hero browse/drop target (`CreateUploadCloudHeroIcon`); upgraded typography to `TextFormattingMode.Ideal` (`760x650`) and modernized Fluent SVG caption/action icons |
 
 ---
 
 ## Architecture Summary
 
-Single file: `iMShare.cs` (~10230 lines)
+Single file: `iMShare.cs` (~10540 lines)
 - No XAML — all programmatic WPF UI
-- Window Dimensions: `720x620` (Min: `640x540`)
+- Window Dimensions: `760x650` (Min: `660x560`)
 - No external frameworks — pure .NET Framework 4.8 / WPF / C# 5 compiler compatible
 - Croc CLI as subprocess — not a library, spawned per transfer
 - ntfy.sh for silent peer signaling (`imshare_sig_*`) — zero chat UI overhead
